@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="64" fill="#0E7490"/>
+  <rect x="36" y="36" width="440" height="440" rx="44" fill="#F8FAFC"/>
+  <rect x="56" y="56" width="400" height="400" rx="28" fill="none" stroke="#CBD5E1" stroke-width="6"/>
+  <!-- Clinical grid ticks -->
+  <path d="M96 112h48M96 112v48M416 112h-48M416 112v48M96 400h48M96 400v-48M416 400h-48M416 400v-48" fill="none" stroke="#94A3B8" stroke-width="6" stroke-linecap="square"/>
+  <!-- Geometric "OT" monogram -->
+  <path d="M188 172c44 0 76 34 76 80s-32 80-76 80-76-34-76-80 32-80 76-80zm0 30c-25 0-42 21-42 50s17 50 42 50 42-21 42-50-17-50-42-50z" fill="#0F172A"/>
+  <path d="M278 176h120v30h-44v122h-32V206h-44v-30z" fill="#0E7490"/>
+  <!-- Clinical pulse baseline + verification mark -->
+  <path d="M116 368h112l18-24 22 44 18-20h48" fill="none" stroke="#0E7490" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="352" y="346" width="44" height="44" rx="8" fill="#0E7490"/>
+  <path d="M364 368l8 8 15-16" fill="none" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

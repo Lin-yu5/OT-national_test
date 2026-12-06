@@ -1,0 +1,800 @@
+const assert = require("assert");
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const zlib = require("zlib");
+
+const BASE_URL = "https://example.com/Occupational-Therapy-Test/";
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (...cs) => cs.forEach((c) => set.add(c)),
+    remove: (...cs) => cs.forEach((c) => set.delete(c)),
+    toggle: (c, force) => {
+      if (force === undefined) {
+        if (set.has(c)) { set.delete(c); return false; }
+        set.add(c); return true;
+      }
+      if (force) set.add(c); else set.delete(c);
+      return Boolean(force);
+    },
+    contains: (c) => set.has(c),
+  };
+}
+
+function makeCacheStorage() {
+  const stores = new Map();
+  let putCount = 0;
+  const open = async (name) => {
+    if (!stores.has(name)) stores.set(name, new Map());
+    const map = stores.get(name);
+    return {
+      async addAll(urls) {
+        for (const u of urls) {
+          const abs = new URL(u, BASE_URL).href;
+          map.set(abs, { ok: true, status: 200, url: abs, body: "v1-shell", clone() { return this; } });
+        }
+      },
+      async match(req, opts = {}) {
+        const raw = typeof req === "string" ? req : req.url;
+        const abs = new URL(raw, BASE_URL).href;
+        if (map.has(abs)) return map.get(abs);
+        if (opts.ignoreSearch) {
+          const clean = abs.split("?")[0];
+          for (const [k, v] of map.entries()) {
+            if (k.split("?")[0] === clean) return v;
+          }
+        }
+        return undefined;
+      },
+      async put(req, resp) {
+        putCount++;
+        const raw = typeof req === "string" ? req : req.url;
+        const abs = new URL(raw, BASE_URL).href;
+        map.set(abs, resp);
+      },
+      async keys() {
+        return [...map.keys()].map((url) => ({ url }));
+      },
+      async delete(req) {
+        const raw = typeof req === "string" ? req : req.url;
+        const abs = new URL(raw, BASE_URL).href;
+        return map.delete(abs);
+      },
+    };
+  };
+  return {
+    stores,
+    get putCount() { return putCount; },
+    resetPutCount() { putCount = 0; },
+    open,
+    async keys() { return [...stores.keys()]; },
+    async delete(k) { return stores.delete(k); },
+  };
+}
+
+function createAppHarness({ initialStorage = {}, hasSwController = false, popupAllowed = true, systemDark = false } = {}) {
+  const elements = new Map();
+  const chips = [];
+  const scrolled = [];
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const fetchedUrls = [];
+  const appCaches = makeCacheStorage();
+  const store = new Map(Object.entries(initialStorage));
+  const colorMeta = { content: initialStorage["color-scheme"] || "light dark" };
+  let online = true;
+  let registeredSw = null;
+
+  const makeEl = (id) => {
+    const el = {
+      id,
+      value: "",
+      textContent: "",
+      hidden: id === "installPwaBtn" || id === "noticeBar" || id === "recentHistoryWrap" || id === "answerSheetDrawer" || id === "paneWrong" || id === "paneStats" || id === "paneBank",
+      disabled: false,
+      checked: id === "mixOptions",
+      className: "",
+      classList: makeClassList(),
+      dataset: {},
+      style: {},
+      attrs: {},
+      offsetHeight: id === "quizNav" ? 104 : 0,
+      _checkedIdx: null,
+      closest() { return { hidden: false }; },
+      querySelector(sel) {
+        if (sel === "input:checked") return this._checkedIdx !== null ? { value: String(this._checkedIdx) } : null;
+        if (sel === ".explain") return (this._ex ||= makeEl(`${id}_ex`));
+        if (sel === ".quiz-actions") return { remove() {} };
+        if (sel === ".status-svg path") return null;
+        const cm = sel.match(/^\.q-chip\[data-qidx="(\d+)"\]$/);
+        if (cm) return chips[+cm[1]] || null;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === ".q-chip.current") return chips.filter((c) => c.classList.contains("current"));
+        if (sel === "input") return (this._inputs ||= [0, 1, 2, 3].map((v) => ({ disabled: false, checked: false, name: id, value: String(v), matches: (s) => s === 'input[type="radio"]' })));
+        if (sel === ".status-svg path") return [];
+        if (sel === "label.opt-item") {
+          return (this._labels ||= [0, 1, 2, 3].map((j) => {
+            const noteEl = makeEl(`${id}_n_${j}`);
+            const elimEl = makeEl(`${id}_e_${j}`);
+            noteEl.hidden = true;
+            return {
+              classList: makeClassList(),
+              querySelector: (subSel) => (subSel === ".opt-elim-btn" ? elimEl : noteEl),
+            };
+          }));
+        }
+        return [];
+      },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      focus() {},
+      select() {},
+      scrollIntoView() { scrolled.push(id); },
+    };
+    Object.defineProperty(el, "innerHTML", {
+      get() { return this._html || ""; },
+      set(v) {
+        this._html = String(v);
+  if (id === "exam" || id === "subject" || id === "wrongSubjectFilter") {
+          const opts = [...this._html.matchAll(/<option(?: value="[^"]*")?>(.*?)<\/option>/g)].map((m) => m[1]);
+          this.options = opts;
+          if (id !== "wrongSubjectFilter" && !opts.includes(this.value)) this.value = opts[0] || "";
+        }
+        if (id === "quiz") {
+          chips.length = 0;
+          for (const m of this._html.matchAll(/class="q-chip" data-qidx="(\d+)"/g)) {
+            const chip = makeEl(`chip_${m[1]}`);
+            chip.classList.add("q-chip");
+            chip.dataset = { qidx: m[1] };
+            chips.push(chip);
+          }
+        }
+      },
+    });
+    return el;
+  };
+
+  const getEl = (id) => (elements.has(id) ? elements.get(id) : (elements.set(id, makeEl(id)), elements.get(id)));
+  getEl("count").value = "5";
+  getEl("noRepeatMode").value = "paper";
+  getEl("noRepeatHours").value = "12";
+  getEl("mixOptions").checked = false;
+
+  const ctx = {
+    document: {
+      getElementById: getEl,
+      querySelector: (sel) => (sel === 'meta[name="color-scheme"]' ? colorMeta : null),
+      createElement: () => makeEl("tmp"),
+      body: { appendChild() {}, removeChild() {} },
+      addEventListener: (ev, fn) => docListeners.set(ev, fn),
+      removeEventListener: (ev, fn) => { if (docListeners.get(ev) === fn) docListeners.delete(ev); },
+    },
+    window: {
+      scrollTo() {},
+      isSecureContext: false,
+      matchMedia: (q) => ({ matches: q.includes("dark") ? systemDark : false, addEventListener() {} }),
+      open: () => (popupAllowed ? {} : null),
+      addEventListener: (ev, fn) => winListeners.set(ev, fn),
+    },
+    location: { protocol: "https:", href: BASE_URL },
+    navigator: {
+      get onLine() { return online; },
+      serviceWorker: {
+        get controller() { return hasSwController ? {} : null; },
+        register: async (p) => { registeredSw = p; },
+      },
+    },
+    caches: appCaches,
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    },
+    fetch: async (url) => {
+      const u = String(url);
+      fetchedUrls.push(u);
+      const abs = new URL(u, BASE_URL).href;
+      if (!online) {
+        const c = await appCaches.open("ot-exam-data-v1");
+        const hit = await c.match(abs);
+        if (hit) return hit;
+        throw new Error("Offline");
+      }
+      const rel = u.split("?")[0].replace(/^\//, "");
+      const buf = fs.readFileSync(rel);
+      return {
+        ok: true,
+        status: 200,
+        url: abs,
+        clone() { return this; },
+        async arrayBuffer() { return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength); },
+      };
+    },
+    alert: () => { throw new Error("Browser alert() must never be called"); },
+    confirm: () => { throw new Error("Browser confirm() must never be called"); },
+    Blob,
+    Response,
+    DecompressionStream,
+    TextDecoder,
+    URL,
+    console,
+    setTimeout,
+    clearTimeout,
+  };
+
+  vm.runInNewContext(fs.readFileSync("app.js", "utf8"), ctx);
+
+  return {
+    ctx,
+    getEl,
+    chips,
+    scrolled,
+    store,
+    colorMeta,
+    docListeners,
+    appCaches,
+    fetchedUrls,
+    winListeners,
+    setOnline: (v) => { online = v; },
+    getRegisteredSw: () => registeredSw,
+    async waitReady() {
+      for (let i = 0; i < 40; i++) {
+        if (getEl("exam").options && getEl("exam").options.length > 1) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    },
+  };
+}
+
+async function testChunksAndDecompression() {
+  const man = JSON.parse(fs.readFileSync("data/manifest.json", "utf8"));
+  assert.strictEqual(man.exams.length, 10);
+  assert.strictEqual(man.subjects.length, 6);
+  assert.strictEqual(man.total, 4800);
+  assert.strictEqual(man.chunks.length, 60);
+
+  let total = 0;
+  for (const c of man.chunks) {
+    const gz = new Uint8Array(fs.readFileSync(path.join("data/chunks", c.file)));
+    assert.strictEqual(gz[0], 0x1f);
+    assert.strictEqual(gz[1], 0x8b);
+    const arr = await new Response(new Blob([gz]).stream().pipeThrough(new DecompressionStream("gzip"))).json();
+    assert.strictEqual(arr.length, c.count);
+    total += arr.length;
+  }
+  assert.strictEqual(total, 4800);
+}
+
+async function testServiceWorker() {
+  const swCaches = makeCacheStorage();
+  swCaches.stores.set("old-cache", new Map([["stale", 1]]));
+  const handlers = {};
+  let online = true;
+  let netFetches = [];
+  let serverHtml = "v2-fresh-html";
+
+  const swCtx = {
+    URL,
+    caches: swCaches,
+    self: {
+      location: { origin: "https://example.com", href: `${BASE_URL}sw.js` },
+      addEventListener: (ev, fn) => { handlers[ev] = fn; },
+      skipWaiting: async () => {},
+      clients: { claim: async () => {} },
+    },
+    fetch: async (req) => {
+      const u = typeof req === "string" ? req : req.url;
+      netFetches.push(u);
+      if (!online) throw new Error("offline");
+      return { ok: true, status: 200, url: u, body: serverHtml, clone() { return { ...this }; } };
+    },
+  };
+  vm.runInNewContext(fs.readFileSync("sw.js", "utf8"), swCtx);
+
+  let p;
+  handlers.install({ waitUntil: (x) => { p = x; } });
+  await p;
+  assert.strictEqual(swCaches.stores.get("ot-exam-app-v3").size, 9);
+
+  handlers.activate({ waitUntil: (x) => { p = x; } });
+  await p;
+  assert(!swCaches.stores.has("old-cache"));
+
+  // Chunk cache-first
+  netFetches = [];
+  let respP;
+  handlers.fetch({ request: { method: "GET", url: `${BASE_URL}data/chunks/115-2_s3.json.gz?v=1`, mode: "cors" }, respondWith: (x) => { respP = x; } });
+  await respP;
+  assert.strictEqual(netFetches.length, 1);
+
+  netFetches = [];
+  handlers.fetch({ request: { method: "GET", url: `${BASE_URL}data/chunks/115-2_s3.json.gz?v=1`, mode: "cors" }, respondWith: (x) => { respP = x; } });
+  await respP;
+  assert.strictEqual(netFetches.length, 0);
+
+  // Online root visit updates "./" and offline navigate returns updated HTML
+  handlers.fetch({ request: { method: "GET", url: BASE_URL, mode: "navigate" }, respondWith: (x) => { respP = x; } });
+  await respP;
+  online = false;
+  handlers.fetch({ request: { method: "GET", url: `${BASE_URL}?from=homescreen`, mode: "navigate" }, respondWith: (x) => { respP = x; } });
+  const nav = await respP;
+  assert.strictEqual(nav.body, "v2-fresh-html");
+}
+
+async function testLazySamplingAndFallbackCap() {
+  const h = createAppHarness();
+  await h.waitReady();
+
+  // Only manifest fetched on startup
+  assert.deepStrictEqual(h.fetchedUrls, ["data/manifest.json"]);
+
+  // Single scope loads 1 chunk
+  h.fetchedUrls.length = 0;
+  h.getEl("exam").value = "115年第二次";
+  h.getEl("subject").value = "心理障礙職能治療學";
+  h.getEl("count").value = "5";
+  await h.ctx.startQuiz("normal");
+  assert.strictEqual(h.fetchedUrls.length, 1);
+  assert.strictEqual(vm.runInNewContext("picked.length", h.ctx), 5);
+
+  // All x All count=1 loads <= 1 chunk; count=10 loads <= 10 chunks
+  h.fetchedUrls.length = 0;
+  h.getEl("exam").value = "全部";
+  h.getEl("subject").value = "全部";
+  h.getEl("count").value = "1";
+  await h.ctx.startQuiz("normal");
+  assert(h.fetchedUrls.length <= 1);
+
+  h.fetchedUrls.length = 0;
+  h.getEl("count").value = "10";
+  await h.ctx.startQuiz("normal");
+  assert(h.fetchedUrls.length <= 10);
+  assert.strictEqual(vm.runInNewContext("picked.length", h.ctx), 10);
+
+  // Fallback loop cap: when count=1 hits only a 2-question 承上題 group in a chunk, stops after <= 2 chunks total
+  const s3 = JSON.parse(zlib.gunzipSync(fs.readFileSync("data/chunks/115-2_s3.json.gz")).toString("utf8"));
+  const gIdx = s3.findIndex((q) => /[承呈同依]上題/.test(q.q));
+  assert(gIdx > 0);
+  const seenOnlyGroupUnseen = {};
+  for (const c of vm.runInNewContext("manifest.chunks", h.ctx)) {
+    for (let num = 1; num <= c.count; num++) {
+      if (c.file === "115-2_s3.json.gz" && (num === s3[gIdx - 1].num || num === s3[gIdx].num)) continue;
+      seenOnlyGroupUnseen[`${c.exam}||${c.subject}||${num}`] = Date.now();
+    }
+  }
+  const hCap = createAppHarness({ initialStorage: { seenQuestions: JSON.stringify(seenOnlyGroupUnseen) } });
+  await hCap.waitReady();
+  hCap.fetchedUrls.length = 0;
+  hCap.getEl("exam").value = "115年第二次";
+  hCap.getEl("subject").value = "心理障礙職能治療學";
+  hCap.getEl("count").value = "1";
+  await hCap.ctx.startQuiz("normal");
+  assert.strictEqual(hCap.fetchedUrls.length, 1);
+  assert.strictEqual(vm.runInNewContext("picked.length", hCap.ctx), 2);
+}
+
+async function testBlankSubmitAndRaces() {
+  const h = createAppHarness({ initialStorage: { instantExplain: "0" } });
+  await h.waitReady();
+  h.getEl("exam").value = "115年第二次";
+  h.getEl("subject").value = "心理障礙職能治療學";
+  h.getEl("count").value = "3";
+
+  // 1. Blank submit -> confirm -> grades blanks as wrong
+  await h.ctx.startQuiz("normal");
+  const p0 = vm.runInNewContext("picked", h.ctx);
+  h.getEl("q0")._checkedIdx = p0[0].answer;
+  h.getEl("q1")._checkedIdx = null;
+  h.getEl("q2")._checkedIdx = null;
+  const s0 = h.ctx.submit({ preventDefault() {} });
+  assert(h.getEl("noticeBar").innerHTML.includes("還有 2 題未作答"));
+  h.getEl("noticeConfirm").onclick();
+  await s0;
+  assert.strictEqual(h.getEl("score").textContent, "得分：1 / 3（33 分，未作答 2 題）");
+
+  // 2. Fill missed question while banner is open, then click Submit again (no deadlock, no scroll to q2)
+  h.getEl("result").hidden = true;
+  await h.ctx.startQuiz("normal");
+  const p1 = vm.runInNewContext("picked", h.ctx);
+  h.getEl("q0")._checkedIdx = p1[0].answer;
+  h.getEl("q1")._checkedIdx = p1[1].answer;
+  h.getEl("q2")._checkedIdx = null;
+  h.scrolled.length = 0;
+  const firstSub = h.ctx.submit({ preventDefault() {} });
+  h.getEl("q2")._checkedIdx = p1[2].answer;
+  await h.ctx.submit({ preventDefault() {} });
+  await firstSub;
+  assert.deepStrictEqual(h.scrolled, ["result"]);
+  assert.strictEqual(h.getEl("score").textContent, "得分：3 / 3（100 分）");
+
+  // 3. Fill missed question while banner is open, then click 仍要交卷 -> actualUnanswered = 0
+  h.getEl("result").hidden = true;
+  await h.ctx.startQuiz("normal");
+  const p2 = vm.runInNewContext("picked", h.ctx);
+  h.getEl("q0")._checkedIdx = p2[0].answer;
+  h.getEl("q1")._checkedIdx = p2[1].answer;
+  h.getEl("q2")._checkedIdx = null;
+  const s2 = h.ctx.submit({ preventDefault() {} });
+  h.getEl("q2")._checkedIdx = p2[2].answer;
+  h.getEl("noticeConfirm").onclick();
+  await s2;
+  assert.strictEqual(h.getEl("score").textContent, "得分：3 / 3（100 分）");
+}
+
+async function testStatsAndTrends() {
+  const h = createAppHarness({
+    initialStorage: {
+      instantExplain: "0",
+      examHistory: JSON.stringify([
+        { time: "t2", subject: "115年第二次・心理障礙職能治療學", correct: 2, total: 5, pct: 40 },
+        { time: "t1", subject: "全部", correct: 5, total: 10, pct: 50 },
+        { time: "t0", subject: "[錯題] 生理障礙職能治療學", correct: 4, total: 5, pct: 80 },
+      ]),
+    },
+  });
+  await h.waitReady();
+
+  const migrated = JSON.parse(h.store.get("subjectStats"));
+  assert.strictEqual(migrated["心理障礙職能治療學"].total, 5);
+  assert.strictEqual(migrated["生理障礙職能治療學"].total, 5);
+  assert.strictEqual(migrated["全部"], undefined);
+  assert(h.getEl("subjectStatsList").innerHTML.indexOf("心理障礙職能治療學") < h.getEl("subjectStatsList").innerHTML.indexOf("生理障礙職能治療學"));
+  assert.strictEqual(h.ctx.computeSubjectTrend([{ c: 1, t: 2 }]).label, "首次作答");
+  assert.strictEqual(h.ctx.computeSubjectTrend([{ c: 2, t: 5 }, { c: 2, t: 5 }, { c: 4, t: 5 }, { c: 5, t: 5 }]).cls, "trend-up");
+  assert.strictEqual(h.ctx.computeSubjectTrend([{ c: 5, t: 5 }, { c: 4, t: 5 }, { c: 2, t: 5 }, { c: 1, t: 5 }]).cls, "trend-down");
+
+  // 25 mixed-subject submits -> cumulative stats exceed 20-entry examHistory cap
+  h.store.delete("subjectStats");
+  h.store.delete("examHistory");
+  h.getEl("exam").value = "全部";
+  h.getEl("subject").value = "全部";
+  h.getEl("count").value = "4";
+  for (let i = 0; i < 25; i++) {
+    await h.ctx.startQuiz("normal");
+    const p = vm.runInNewContext("picked", h.ctx);
+    p.forEach((q, idx) => { h.getEl(`q${idx}`)._checkedIdx = q.answer; });
+    await h.ctx.submit({ preventDefault() {} });
+  }
+  const cum = JSON.parse(h.store.get("subjectStats"));
+  assert.strictEqual(Object.values(cum).reduce((s, v) => s + v.total, 0), 100);
+  assert.strictEqual(JSON.parse(h.store.get("examHistory")).length, 20);
+}
+
+async function testPwaAndPopupFallback() {
+  // Without SW controller: downloadAllChunksOffline puts 60 chunks once each
+  const hNoCtrl = createAppHarness({ hasSwController: false });
+  await hNoCtrl.waitReady();
+  assert.strictEqual(hNoCtrl.getRegisteredSw(), "./sw.js");
+  hNoCtrl.appCaches.resetPutCount();
+  await hNoCtrl.getEl("offlineCacheBtn").onclick();
+  assert.strictEqual(hNoCtrl.appCaches.putCount, 60);
+  assert.strictEqual(hNoCtrl.getEl("offlineCacheBtn").textContent, "離線題庫已就緒（60/60）");
+
+  // Offline startQuiz succeeds from cache; uncached shows offline notice
+  hNoCtrl.setOnline(false);
+  vm.runInNewContext("chunkCache.clear()", hNoCtrl.ctx);
+  hNoCtrl.getEl("exam").value = "115年第二次";
+  hNoCtrl.getEl("subject").value = "心理障礙職能治療學";
+  await hNoCtrl.ctx.startQuiz("normal");
+  assert.strictEqual(vm.runInNewContext("picked.length", hNoCtrl.ctx), 5);
+
+  await (await hNoCtrl.appCaches.open("ot-exam-data-v1")).delete(
+    hNoCtrl.ctx.resolveAppUrl(hNoCtrl.ctx.getChunkUrl(vm.runInNewContext('chunkByPair.get("108年第一次||生理障礙職能治療學")', hNoCtrl.ctx)))
+  );
+  vm.runInNewContext("chunkCache.clear()", hNoCtrl.ctx);
+  hNoCtrl.getEl("exam").value = "108年第一次";
+  hNoCtrl.getEl("subject").value = "生理障礙職能治療學";
+  await hNoCtrl.ctx.startQuiz("normal");
+  assert(hNoCtrl.getEl("noticeBar").innerHTML.includes("離線下載全題庫"));
+
+  // With SW controller: downloadAllChunksOffline performs 0 duplicate main-thread cache.put calls
+  const hCtrl = createAppHarness({ hasSwController: true, popupAllowed: false });
+  await hCtrl.waitReady();
+  hCtrl.appCaches.resetPutCount();
+  await hCtrl.getEl("offlineCacheBtn").onclick();
+  assert.strictEqual(hCtrl.appCaches.putCount, 0);
+
+  // Popup-blocked window.open shows fallback link in noticeBar
+  await hCtrl.ctx.askGeminiWithQuestion({
+    exam: "115年第二次",
+    subject: "心理障礙職能治療學",
+    num: 1,
+    q: "測試題幹",
+    options: ["A", "B", "C", "D"],
+    answer: 0,
+  }, 0, null, "aiMode");
+  assert(hCtrl.getEl("noticeBar").innerHTML.includes("開啟 Gemini ↗"));
+}
+
+async function testFirstTimeUiDefaults() {
+  const h = createAppHarness();
+  const presetBtns = [1, 10, 20, 50, 80].map((n) => ({
+    dataset: { count: String(n) },
+    classList: makeClassList(),
+  }));
+  h.getEl("countPresets").querySelectorAll = () => presetBtns;
+  h.getEl("count").value = "1";
+  h.ctx.syncCountPresetUI();
+
+  await h.waitReady();
+
+  // Friendly bank label and hidden resetBank when using built-in bank
+  assert(h.getEl("bankInfo").textContent.includes("歷屆國考題庫（108–115 年，共 4,800 題）"));
+  assert.strictEqual(h.getEl("resetBank").hidden, true);
+
+  // Calm empty wrong-book state
+  assert(h.getEl("wrongSection").classList.contains("is-empty"));
+  assert.strictEqual(h.getEl("wrongActions").hidden, true);
+
+  // Preset click updates #count and active class
+  assert(presetBtns[0].classList.contains("active"));
+  h.getEl("countPresets").onclick({ target: { closest: () => presetBtns[3] } });
+  assert.strictEqual(h.getEl("count").value, "50");
+  assert(!presetBtns[0].classList.contains("active") && presetBtns[3].classList.contains("active"));
+
+  // CSV bank unhides resetBank; adding a wrong question unhides wrongActions
+  h.store.set("examBank", JSON.stringify([{ subject: "骨科", q: "題目", options: ["A", "B"], answer: 0 }]));
+  await h.ctx.loadBank();
+  assert.strictEqual(h.getEl("resetBank").hidden, false);
+
+  h.ctx.addWrongQuestion({ exam: "115年第二次", subject: "心理障礙職能治療學", num: 1, q: "錯題", options: ["A", "B"], answer: 0 });
+  h.ctx.renderWrongBook();
+  assert(!h.getEl("wrongSection").classList.contains("is-empty"));
+  assert.strictEqual(h.getEl("wrongActions").hidden, false);
+}
+
+async function testInstantExplainMode() {
+  // 1. Default ON, persists "0" to turn OFF
+  const h = createAppHarness();
+  await h.waitReady();
+  assert.strictEqual(h.getEl("instantExplain").checked, true);
+
+  h.getEl("exam").value = "115年第二次";
+  h.getEl("subject").value = "心理障礙職能治療學";
+  h.getEl("count").value = "3";
+  await h.ctx.startQuiz("normal");
+
+  assert(h.getEl("quiz").innerHTML.includes('id="cancelQuiz"'));
+  assert(!h.getEl("quiz").innerHTML.includes('type="submit"'));
+  assert(!h.getEl("quiz").innerHTML.includes("完成並記錄成績"));
+  const p = vm.runInNewContext("picked", h.ctx);
+
+  // Answer Q1 right and Q2 wrong via onchange -> immediate lock + reveal + chip color + live progress, NO storage writes yet
+  const q0Right = p[0].answer;
+  const q1Wrong = (p[1].answer + 1) % 4;
+  h.getEl("q0")._checkedIdx = q0Right;
+  h.getEl("quiz").onchange({
+    target: { name: "q0", value: String(q0Right), matches: (s) => s === 'input[type="radio"]' },
+  });
+  h.getEl("q1")._checkedIdx = q1Wrong;
+  h.getEl("quiz").onchange({
+    target: { name: "q1", value: String(q1Wrong), matches: (s) => s === 'input[type="radio"]' },
+  });
+
+  assert(h.getEl("q0").classList.contains("right"));
+  assert(h.getEl("q1").classList.contains("wrong"));
+  assert(h.getEl("q0").querySelectorAll("input").every((el) => el.disabled === true));
+  assert.strictEqual(h.getEl("q0").querySelector(".explain").hidden, false);
+  assert.strictEqual(h.getEl("q0").querySelectorAll("label.opt-item")[0].querySelector(".opt-note").hidden, !p[0].optionExplains?.[0]);
+  assert(h.chips[0].classList.contains("right") && !h.chips[0].classList.contains("answered"));
+  assert(h.chips[1].classList.contains("wrong"));
+  assert(h.getEl("quizProgress").innerHTML.includes("2 / 3"));
+  assert(h.getEl("quizProgress").innerHTML.includes("答對 1、答錯 1"));
+  assert.strictEqual(h.getEl("result").hidden, true);
+  assert.strictEqual(h.store.get("wrongBook"), undefined);
+  assert.strictEqual(h.store.get("subjectStats"), undefined);
+  assert.strictEqual(h.store.get("examHistory"), undefined);
+
+  // 2. Cancel quiz leaves zero records
+  h.getEl("cancelQuiz").onclick();
+  assert.strictEqual(h.store.get("wrongBook"), undefined);
+  assert.strictEqual(h.store.get("subjectStats"), undefined);
+  assert.strictEqual(h.store.get("examHistory"), undefined);
+
+  // 3. Re-run and answer all 3 questions -> auto-finalizes without scrolling away; submit() is a no-op
+  await h.ctx.startQuiz("normal");
+  h.scrolled.length = 0;
+  const p2 = vm.runInNewContext("picked", h.ctx);
+  h.getEl("q0")._checkedIdx = p2[0].answer;
+  h.getEl("quiz").onchange({
+    target: { name: "q0", value: String(p2[0].answer), matches: (s) => s === 'input[type="radio"]' },
+  });
+  h.getEl("q1")._checkedIdx = (p2[1].answer + 1) % 4;
+  h.getEl("quiz").onchange({
+    target: { name: "q1", value: String(h.getEl("q1")._checkedIdx), matches: (s) => s === 'input[type="radio"]' },
+  });
+  assert.strictEqual(h.getEl("result").hidden, true);
+  h.getEl("q2")._checkedIdx = p2[2].answer;
+  h.getEl("quiz").onchange({
+    target: { name: "q2", value: String(p2[2].answer), matches: (s) => s === 'input[type="radio"]' },
+  });
+  assert.strictEqual(h.getEl("result").hidden, false);
+  assert.strictEqual(h.getEl("jumpUnanswered").hidden, true);
+  assert(!h.scrolled.includes("result"));
+  assert.strictEqual(h.getEl("score").textContent, "得分：2 / 3（67 分）");
+  assert.strictEqual(JSON.parse(h.store.get("wrongBook")).length, 1);
+  assert.strictEqual(JSON.parse(h.store.get("subjectStats"))["心理障礙職能治療學"].total, 3);
+  assert.strictEqual(JSON.parse(h.store.get("examHistory")).length, 1);
+
+  await h.ctx.submit({ preventDefault() {} });
+  assert.strictEqual(JSON.parse(h.store.get("examHistory")).length, 1);
+
+  // 4. Turn OFF -> persists "0", renders "交卷", onchange does NOT reveal
+  h.getEl("instantExplain").checked = false;
+  h.getEl("instantExplain").onchange();
+  assert.strictEqual(h.store.get("instantExplain"), "0");
+
+  const hOff = createAppHarness({ initialStorage: { instantExplain: "0" } });
+  await hOff.waitReady();
+  assert.strictEqual(hOff.getEl("instantExplain").checked, false);
+  hOff.getEl("exam").value = "115年第二次";
+  hOff.getEl("subject").value = "心理障礙職能治療學";
+  hOff.getEl("count").value = "2";
+  await hOff.ctx.startQuiz("normal");
+  assert(hOff.getEl("quiz").innerHTML.includes(">交卷<"));
+  const pOff = vm.runInNewContext("picked", hOff.ctx);
+  hOff.getEl("q0")._checkedIdx = pOff[0].answer;
+  hOff.getEl("quiz").onchange({
+    target: { name: "q0", value: String(pOff[0].answer), matches: (s) => s === 'input[type="radio"]' },
+  });
+  assert.strictEqual(pOff[0]._revealed, undefined);
+  assert(!hOff.getEl("q0").classList.contains("right") && !hOff.getEl("q0").classList.contains("wrong"));
+  assert(hOff.chips[0].classList.contains("answered"));
+}
+
+async function testFocusModeAndThemeToggle() {
+  const h = createAppHarness({ systemDark: false });
+  await h.waitReady();
+
+  // 1. Two-state theme toggle (system light -> stored dark -> revert to system light dark)
+  h.getEl("themeToggle").onclick();
+  assert.strictEqual(h.store.get("color-scheme"), "dark");
+  assert.strictEqual(h.colorMeta.content, "dark");
+  h.getEl("themeToggle").onclick();
+  assert.strictEqual(h.store.get("color-scheme"), undefined);
+  assert.strictEqual(h.colorMeta.content, "light dark");
+
+  // 2. Focus mode navigation, view toggle, and keyboard shortcuts
+  h.getEl("exam").value = "115年第二次";
+  h.getEl("subject").value = "心理障礙職能治療學";
+  h.getEl("count").value = "3";
+  await h.ctx.startQuiz("normal");
+
+  assert.strictEqual(h.getEl("quiz").dataset.view, "focus");
+  assert(h.getEl("q0").classList.contains("is-active"));
+  assert(!h.getEl("q1").classList.contains("is-active"));
+
+  // Keyboard ArrowRight moves to Q2, ArrowLeft returns to Q1
+  const keydown = h.docListeners.get("keydown");
+  assert.strictEqual(typeof keydown, "function");
+  keydown({ key: "ArrowRight", target: {}, preventDefault() {} });
+  assert(h.getEl("q1").classList.contains("is-active"));
+  assert(!h.getEl("q0").classList.contains("is-active"));
+  keydown({ key: "ArrowLeft", target: {}, preventDefault() {} });
+  assert(h.getEl("q0").classList.contains("is-active"));
+
+  // Keyboard 'a' selects option 0 on Q1 and reveals in instantExplain mode
+  const p = vm.runInNewContext("picked", h.ctx);
+  keydown({ key: "a", target: {}, preventDefault() {} });
+  assert.strictEqual(p[0]._revealed, true);
+  assert.strictEqual(p[0].chosen, 0);
+
+  // Toggle between focus and all-questions view
+  h.getEl("quiz").onclick({ target: { closest: (s) => (s === "#toggleQuizView" ? {} : null) } });
+  assert.strictEqual(h.getEl("quiz").dataset.view, "all");
+  h.getEl("quiz").onclick({ target: { closest: (s) => (s === "#toggleQuizView" ? {} : null) } });
+  assert.strictEqual(h.getEl("quiz").dataset.view, "focus");
+}
+
+async function testWorkbenchAndExamTools() {
+  const h = createAppHarness({ initialStorage: { instantExplain: "0" } });
+  await h.waitReady();
+
+  // 1. Workspace switching
+  h.ctx.switchWorkspace("wrong");
+  assert.strictEqual(h.getEl("paneLauncher").hidden, true);
+  assert.strictEqual(h.getEl("paneWrong").hidden, false);
+  h.ctx.switchWorkspace("stats");
+  assert.strictEqual(h.getEl("paneStats").hidden, false);
+  h.ctx.switchWorkspace("launcher");
+  assert.strictEqual(h.getEl("paneLauncher").hidden, false);
+
+  // 2. Wrong book subject filter
+  h.ctx.addWrongQuestion({ exam: "115年第二次", subject: "心理障礙職能治療學", num: 1, q: "心障錯題", options: ["A", "B"], answer: 0 });
+  h.ctx.addWrongQuestion({ exam: "115年第二次", subject: "生理障礙職能治療學", num: 2, q: "生障錯題", options: ["A", "B"], answer: 1 });
+  h.getEl("wrongSubjectFilter").value = "心理障礙職能治療學";
+  h.ctx.renderWrongBook();
+  assert(h.getEl("wrongList").innerHTML.includes("心障錯題"));
+  assert(!h.getEl("wrongList").innerHTML.includes("生障錯題"));
+  assert.strictEqual(h.getEl("navWrongBadge").textContent, "2");
+
+  // 3. Page-5 mode, flagging, option elimination, and post-exam review filter
+  h.getEl("exam").value = "115年第二次";
+  h.getEl("subject").value = "心理障礙職能治療學";
+  h.getEl("count").value = "7";
+  await h.ctx.startQuiz("normal");
+
+  h.getEl("quiz").onclick({ target: { closest: (s) => (s === ".view-seg-btn" ? { dataset: { viewMode: "page5" } } : null) } });
+  assert.strictEqual(h.getEl("quiz").dataset.view, "page5");
+  assert(h.getEl("q0").classList.contains("is-active"));
+  assert(h.getEl("q4").classList.contains("is-active"));
+  assert(!h.getEl("q5").classList.contains("is-active"));
+
+  const keydown = h.docListeners.get("keydown");
+  keydown({ key: "ArrowRight", target: {}, preventDefault() {} });
+  assert(!h.getEl("q0").classList.contains("is-active"));
+  assert(h.getEl("q5").classList.contains("is-active"));
+  assert(h.getEl("q6").classList.contains("is-active"));
+
+  // Flag Q0 and eliminate option 1 on Q0
+  h.ctx.toggleQuestionFlag(0);
+  assert(h.getEl("q0").classList.contains("is-flagged"));
+  assert(h.chips[0].classList.contains("flagged"));
+  assert.strictEqual(h.getEl("quizFlagCount").hidden, false);
+
+  h.ctx.toggleOptionEliminate(0, 1);
+  assert(h.getEl("q0").querySelectorAll("label.opt-item")[1].classList.contains("opt-eliminated"));
+
+  // Submit all correct except Q0 wrong, then test review filters
+  const p = vm.runInNewContext("picked", h.ctx);
+  p.forEach((q, idx) => {
+    h.getEl(`q${idx}`)._checkedIdx = idx === 0 ? (q.answer + 1) % 4 : q.answer;
+  });
+  await h.ctx.submit({ preventDefault() {} });
+  assert.strictEqual(h.getEl("quizReviewFilter").hidden, false);
+
+  h.ctx.applyReviewFilter("wrong");
+  assert(!h.getEl("q0").classList.contains("is-filtered-out"));
+  assert(h.getEl("q1").classList.contains("is-filtered-out"));
+
+  h.ctx.applyReviewFilter("flagged");
+  assert(!h.getEl("q0").classList.contains("is-filtered-out"));
+  assert(h.getEl("q2").classList.contains("is-filtered-out"));
+
+  // 4. Manifest load failure on file:// shows actionable notice & non-empty select fallback
+  const hFail = createAppHarness();
+  hFail.ctx.location.protocol = "file:";
+  hFail.ctx.fetch = async () => { throw new Error("CORS blocked"); };
+  vm.runInNewContext("manifest = null", hFail.ctx);
+  await hFail.ctx.loadBank();
+  assert(hFail.getEl("repeatInfo").textContent.includes("file://"));
+  assert.strictEqual(hFail.getEl("exam").options[0], "（尚未載入題庫）");
+  assert.strictEqual(hFail.getEl("subject").options[0], "（尚未載入題庫）");
+  assert.strictEqual(hFail.getEl("noticeBar").hidden, false);
+
+  // 5. file:// mode with data/local-bank.js loads all 4,800 questions & runs quiz with 0 fetch() calls
+  const hLocal = createAppHarness();
+  hLocal.ctx.location.protocol = "file:";
+  hLocal.fetchedUrls.length = 0;
+  vm.runInNewContext(fs.readFileSync("data/local-bank.js", "utf8"), hLocal.ctx);
+  vm.runInNewContext("manifest = null; chunkCache.clear();", hLocal.ctx);
+  await hLocal.ctx.loadBank();
+  assert.strictEqual(hLocal.fetchedUrls.length, 0);
+  assert(hLocal.getEl("exam").options.includes("115年第二次"));
+  assert(hLocal.getEl("subject").options.includes("心理障礙職能治療學"));
+  hLocal.getEl("count").value = "3";
+  await hLocal.ctx.startQuiz("normal");
+  assert.strictEqual(hLocal.fetchedUrls.length, 0);
+  assert.strictEqual(vm.runInNewContext("picked.length", hLocal.ctx), 3);
+}
+
+(async () => {
+  await testChunksAndDecompression();
+  await testServiceWorker();
+  await testLazySamplingAndFallbackCap();
+  await testBlankSubmitAndRaces();
+  await testStatsAndTrends();
+  await testPwaAndPopupFallback();
+  await testFirstTimeUiDefaults();
+  await testInstantExplainMode();
+  await testFocusModeAndThemeToggle();
+  await testWorkbenchAndExamTools();
+  console.log("All test.js suites passed!");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
