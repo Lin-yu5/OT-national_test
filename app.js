@@ -22,6 +22,7 @@ let pendingConfirmResolve = null;
 let noticeEscHandler = null;
 let prefersReducedMotion = false;
 let motionMatchMedia = null;
+let setupTimeline = null;
 
 function initMotionController() {
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
@@ -44,7 +45,21 @@ function animateSetupCards() {
     ? $("setup")
     : document.querySelector?.(`.workspace-pane[data-workspace="${activeWorkspace}"] .ws-panel`);
   if (!target || target.hidden) return;
-  gsap.fromTo(
+  if (setupTimeline) setupTimeline.kill();
+  if (activeWorkspace === "launcher") {
+    const kpis = target.querySelectorAll?.(".hero-kpi");
+    const scenarios = target.querySelectorAll?.(".scenario-btn");
+    setupTimeline = gsap.timeline({ defaults: { ease: "power2.out", clearProps: "transform,opacity,visibility" } });
+    setupTimeline.fromTo(target, { y: 10, autoAlpha: 0 }, { y: 0, autoAlpha: 1, duration: 0.24 }, 0);
+    if (kpis?.length) {
+      setupTimeline.fromTo(kpis, { y: 8, autoAlpha: 0 }, { y: 0, autoAlpha: 1, duration: 0.24, stagger: 0.045 }, 0.05);
+    }
+    if (scenarios?.length) {
+      setupTimeline.fromTo(scenarios, { y: 10, autoAlpha: 0 }, { y: 0, autoAlpha: 1, duration: 0.26, stagger: 0.05 }, 0.09);
+    }
+    return;
+  }
+  setupTimeline = gsap.fromTo(
     target,
     { y: 10, autoAlpha: 0 },
     { y: 0, autoAlpha: 1, duration: 0.26, ease: "power2.out", overwrite: "auto", clearProps: "transform,opacity,visibility" }
@@ -78,7 +93,16 @@ function animateRevealFeedback(box, ok) {
       { strokeDashoffset: 0, duration: 0.32, stagger: 0.06, ease: "power2.out" }
     );
   }
-  if (!ok) {
+  if (ok) {
+    const badge = box.querySelector?.(".opt-item.opt-correct .opt-letter");
+    if (badge) {
+      gsap.fromTo(
+        badge,
+        { scale: 0.8 },
+        { scale: 1, duration: 0.28, ease: "back.out(2.2)", overwrite: "auto", clearProps: "transform" }
+      );
+    }
+  } else {
     gsap.fromTo(
       box,
       { x: -4 },
@@ -141,8 +165,20 @@ function animateResultSummary(pct) {
 function initThemeToggle() {
   const btn = $("themeToggle");
   const meta = typeof document !== "undefined" ? document.querySelector?.('meta[name="color-scheme"]') : null;
+  const darkMq = typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia("(prefers-color-scheme: dark)")
+    : null;
+  const getRenderedScheme = () => {
+    const stored = localStorage.getItem("color-scheme");
+    if (stored === "light" || stored === "dark") return stored;
+    return darkMq?.matches ? "dark" : "light";
+  };
+  const syncSwitchAria = () => {
+    if (btn) btn.setAttribute?.("aria-checked", String(getRenderedScheme() === "dark"));
+  };
   const applyMeta = (val) => {
     if (meta) meta.content = val;
+    syncSwitchAria();
   };
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("storage", (ev) => {
@@ -150,12 +186,12 @@ function initThemeToggle() {
       applyMeta(ev.newValue === "light" || ev.newValue === "dark" ? ev.newValue : "light dark");
     });
   }
+  darkMq?.addEventListener?.("change", syncSwitchAria);
+  syncSwitchAria();
   if (!btn) return;
   btn.onclick = () => {
-    const stored = localStorage.getItem("color-scheme");
-    const sysDark = typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-color-scheme: dark)")?.matches);
-    const rendered = stored === "light" || stored === "dark" ? stored : (sysDark ? "dark" : "light");
-    const target = rendered === "dark" ? "light" : "dark";
+    const sysDark = Boolean(darkMq?.matches);
+    const target = getRenderedScheme() === "dark" ? "light" : "dark";
     const sysRendered = sysDark ? "dark" : "light";
     if (target === sysRendered) {
       localStorage.removeItem("color-scheme");
@@ -163,6 +199,20 @@ function initThemeToggle() {
     } else {
       localStorage.setItem("color-scheme", target);
       applyMeta(target);
+    }
+    if (typeof gsap !== "undefined" && !prefersReducedMotion) {
+      const icon = btn.querySelector?.(target === "dark" ? ".switch-icon-moon" : ".switch-icon-sun");
+      if (icon) {
+        gsap.fromTo(
+          icon,
+          { rotation: -45, scale: 0.7 },
+          { rotation: 0, scale: 1, duration: 0.34, ease: "back.out(1.7)", overwrite: true, clearProps: "transform" }
+        );
+      }
+      const mainEl = document.querySelector?.(".workbench-main");
+      if (mainEl) {
+        gsap.fromTo(mainEl, { autoAlpha: 0.92 }, { autoAlpha: 1, duration: 0.22, ease: "power1.out", overwrite: "auto", clearProps: "opacity,visibility" });
+      }
     }
   };
 }
@@ -348,6 +398,13 @@ function toggleAnswerSheetDrawer(forceOpen) {
   if (!drawer) return;
   const willOpen = forceOpen === undefined ? drawer.hidden : Boolean(forceOpen);
   drawer.hidden = !willOpen;
+  if (willOpen && typeof gsap !== "undefined" && !prefersReducedMotion) {
+    gsap.fromTo(
+      drawer,
+      { x: 18, autoAlpha: 0 },
+      { x: 0, autoAlpha: 1, duration: 0.22, ease: "power2.out", overwrite: true, clearProps: "transform,opacity,visibility" }
+    );
+  }
   if (toggleBtn) {
     toggleBtn.setAttribute("aria-expanded", String(willOpen));
     if (!willOpen && forceOpen === false) toggleBtn.focus?.();

@@ -301,7 +301,7 @@ async function testServiceWorker() {
   let p;
   handlers.install({ waitUntil: (x) => { p = x; } });
   await p;
-  assert.strictEqual(swCaches.stores.get("ot-exam-app-v4").size, 9);
+  assert.strictEqual(swCaches.stores.get("ot-exam-app-v6").size, 9);
 
   handlers.activate({ waitUntil: (x) => { p = x; } });
   await p;

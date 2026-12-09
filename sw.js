@@ -1,4 +1,4 @@
-const APP_CACHE = "ot-exam-app-v4";
+const APP_CACHE = "ot-exam-app-v6";
 const DATA_CACHE = "ot-exam-data-v1";
 
 const APP_SHELL = [
