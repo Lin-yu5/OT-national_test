@@ -1266,7 +1266,7 @@ async function startQuiz(mode = "normal") {
       const displayQ = q.prevStem ? `【前題題幹】${q.prevStem}\n\n${q.q}` : q.q;
       if (!mixOptions) return { ...q, q: displayQ, rawQ };
       const order = shuffle(q.options.map((_, i) => i));
-      const item = { ...q, q: displayQ, rawQ, options: order.map((i) => q.options[i]), answer: order.indexOf(q.answer) };
+      const item = { ...q, q: displayQ, rawQ, _optOrder: order, options: order.map((i) => q.options[i]), answer: order.indexOf(q.answer) };
       if (q.answers) item.answers = q.answers.map((a) => order.indexOf(a));
       if (q.optionExplains) item.optionExplains = order.map((i) => q.optionExplains[i]);
       return item;
@@ -1284,6 +1284,7 @@ async function startQuiz(mode = "normal") {
         <div class="quiz-nav-head">
           <div class="quiz-progress-wrap">
             <span id="quizProgress" class="quiz-progress">作答進度：<strong>0 / ${picked.length}</strong>（剩 ${picked.length} 題）</span>
+            <span class="quiz-mode-pill">${quizInstantExplain ? "每題立即對答案" : "交卷統一對答案"}</span>
             <span id="quizFlagCount" class="quiz-flag-pill" hidden>⚑ 待查 0</span>
           </div>
           <div class="quiz-nav-actions">
@@ -1469,6 +1470,87 @@ async function askGeminiWithQuestion(q, chosen, btnEl, target = "aiMode") {
   }
 }
 
+function getMergedOptionExplain(q, displayIdx) {
+  const builtin = q.optionExplains?.[displayIdx] || "";
+  const ue = getUserExplain(q);
+  const origIdx = q._optOrder ? q._optOrder[displayIdx] : displayIdx;
+  const userOpt = ue?.options?.[origIdx] || "";
+  if (builtin && userOpt) return `${builtin}\n（筆記）${userOpt}`;
+  return userOpt || builtin || "";
+}
+
+function buildExplainEditorHtml(q, key, { qIdx = null, showEditor = false } = {}) {
+  const ue = getUserExplain(q);
+  const noteVal = ue?.note || "";
+  const optsHtml = q.options.map((opt, j) => {
+    const origIdx = q._optOrder ? q._optOrder[j] : j;
+    const optVal = ue?.options?.[origIdx] || "";
+    const shortOpt = stripImgTags(opt).slice(0, 22);
+    return `<label>選項 (${"ABCDEFGH"[j]}) ${esc(shortOpt)}${stripImgTags(opt).length > 22 ? "…" : ""}` +
+      `<input type="text" class="explain-opt-input" data-disp-idx="${j}" value="${esc(optVal)}" placeholder="可選填此選項對錯原因" /></label>`;
+  }).join("");
+  const targetAttr = qIdx !== null ? `data-qidx="${qIdx}"` : `data-key="${esc(key)}"`;
+  return `<div class="explain-editor" ${targetAttr} ${showEditor ? "" : "hidden"}>` +
+    `<label>本題詳解／個人筆記` +
+    `<textarea class="explain-note-input" placeholder="可貼上從 Gemini 查到的解析，或記錄自己的解題關鍵字（儲存後永久離線保留）">${esc(noteVal)}</textarea></label>` +
+    `<div class="explain-editor-grid">${optsHtml}</div>` +
+    `<div class="explain-editor-actions">` +
+    `<button type="button" class="save-explain-btn" ${targetAttr}>儲存詳解</button>` +
+    (ue ? `<button type="button" class="secondary clear-explain-btn" ${targetAttr}>清除筆記</button>` : "") +
+    `<button type="button" class="secondary cancel-explain-btn" ${targetAttr}>取消</button>` +
+    `</div></div>`;
+}
+
+function renderRevealedExplainSection(q, i) {
+  const box = $(`q${i}`);
+  if (!box) return;
+  const ansIndices = q.answers || [q.answer];
+  const chosen = q.chosen ?? null;
+  const ok = Boolean(q._ok);
+  const ansLabel = ansIndices.map((a) => `(${"ABCDEFGH"[a]}) ${fmt(q.options[a])}`).join(" 或 ");
+  const source = [q.exam, q.subject, q.num ? `第 ${q.num} 題` : ""].filter(Boolean).join("・");
+  const key = getQKey(q.rawQ || q);
+  const ue = getUserExplain(q);
+
+  box.querySelectorAll("label.opt-item").forEach((labelEl, j) => {
+    const isAns = ansIndices.includes(j);
+    const noteEl = labelEl.querySelector(".opt-note");
+    const noteText = getMergedOptionExplain(q, j);
+    if (noteEl) {
+      if (noteText) {
+        noteEl.innerHTML = `<span class="opt-tag ${isAns ? "tag-right" : "tag-wrong"}">${isAns ? "✔ 正解選項" : "✘ 選項解析"}</span> ${fmt(noteText)}`;
+        noteEl.hidden = false;
+      } else {
+        noteEl.innerHTML = "";
+        noteEl.hidden = true;
+      }
+    }
+  });
+
+  const ex = box.querySelector(".explain");
+  if (ex) {
+    const statusText = ok
+      ? "答對"
+      : `${chosen === null ? "未作答" : "答錯"}，正確答案：${ansLabel}`;
+    const statusSvg = ok
+      ? `<svg class="status-svg is-right" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4 4L19 7" pathLength="1" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+      : `<svg class="status-svg is-wrong" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12" pathLength="1" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M18 6l-12 12" pathLength="1" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>`;
+    const userNoteHtml = ue?.note
+      ? `<div class="user-note-box"><div class="user-note-head">📝 我的詳解筆記</div>${esc(ue.note)}</div>`
+      : "";
+    ex.innerHTML = `<div class="explain-status">${statusSvg}<span>${statusText}${q.explain ? "｜" + esc(q.explain) : ""}</span></div>` +
+      (source ? `<div class="q-source">出處：${esc(source)}</div>` : "") +
+      userNoteHtml +
+      `<div class="gemini-bar">` +
+      `<button type="button" class="gemini-btn" data-qidx="${i}" data-target="aiMode">問問 Gemini（網頁搜尋）</button>` +
+      `<button type="button" class="gemini-btn secondary" data-qidx="${i}" data-target="geminiApp">複製題目到 Gemini App</button>` +
+      `<button type="button" class="secondary edit-explain-btn" data-qidx="${i}">${ue ? "📝 編輯詳解筆記" : "📝 新增詳解筆記"}</button>` +
+      `</div>` +
+      buildExplainEditorHtml(q, key, { qIdx: i, showEditor: false });
+    ex.hidden = false;
+  }
+}
+
 function revealQuestionResult(q, i, chosen) {
   if (q._revealed) return Boolean(q._ok);
   const ok = chosen !== null && (q.answers ? q.answers.includes(chosen) : chosen === q.answer);
@@ -1482,39 +1564,14 @@ function revealQuestionResult(q, i, chosen) {
     box.classList.add(ok ? "right" : "wrong");
     box.querySelectorAll("input").forEach((el) => (el.disabled = true));
     box.querySelectorAll?.(".opt-elim-btn")?.forEach((el) => (el.disabled = true));
-    const ex = box.querySelector(".explain");
     const ansIndices = q.answers || [q.answer];
-    const ansLabel = ansIndices.map((a) => `(${"ABCDEFGH"[a]}) ${fmt(q.options[a])}`).join(" 或 ");
-    const source = [q.exam, q.subject, q.num ? `第 ${q.num} 題` : ""].filter(Boolean).join("・");
-
     box.querySelectorAll("label.opt-item").forEach((labelEl, j) => {
       const isAns = ansIndices.includes(j);
       const isChosenWrong = chosen !== null && j === chosen && !isAns;
       if (isAns) labelEl.classList.add("opt-correct");
       else if (isChosenWrong) labelEl.classList.add("opt-wrong");
-      const noteEl = labelEl.querySelector(".opt-note");
-      const noteText = q.optionExplains?.[j];
-      if (noteEl && noteText) {
-        noteEl.innerHTML = `<span class="opt-tag ${isAns ? "tag-right" : "tag-wrong"}">${isAns ? "✔ 正解選項" : "✘ 選項解析"}</span> ${fmt(noteText)}`;
-        noteEl.hidden = false;
-      }
     });
-
-    if (ex) {
-      const statusText = ok
-        ? "答對"
-        : `${chosen === null ? "未作答" : "答錯"}，正確答案：${ansLabel}`;
-      const statusSvg = ok
-        ? `<svg class="status-svg is-right" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4 4L19 7" pathLength="1" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`
-        : `<svg class="status-svg is-wrong" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12" pathLength="1" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M18 6l-12 12" pathLength="1" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>`;
-      ex.innerHTML = `<div class="explain-status">${statusSvg}<span>${statusText}${q.explain ? "｜" + esc(q.explain) : ""}</span></div>` +
-        (source ? `<div class="q-source">出處：${esc(source)}</div>` : "") +
-        `<div class="gemini-bar">` +
-        `<button type="button" class="gemini-btn" data-qidx="${i}" data-target="aiMode">問問 Gemini（網頁搜尋）</button>` +
-        `<button type="button" class="gemini-btn secondary" data-qidx="${i}" data-target="geminiApp">複製題目到 Gemini App</button>` +
-        `</div>`;
-      ex.hidden = false;
-    }
+    renderRevealedExplainSection(q, i);
     if (quizInstantExplain) animateRevealFeedback(box, ok);
   }
 
@@ -1621,6 +1678,60 @@ function getQKey(q) {
   return `${q.exam || ""}||${q.subject || ""}||${q.num || q.q}`;
 }
 
+function loadUserExplains() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem("userExplains") || "{}");
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function getUserExplain(q) {
+  const key = getQKey(q.rawQ || q);
+  const entry = loadUserExplains()[key];
+  if (!entry) return null;
+  if (Array.isArray(entry)) return { note: "", options: entry };
+  return {
+    note: String(entry.note || ""),
+    options: Array.isArray(entry.options) ? entry.options : [],
+    updatedAt: entry.updatedAt || "",
+  };
+}
+
+function refreshUserExplainCount() {
+  const el = $("userExplainCount");
+  if (!el) return;
+  const count = Object.keys(loadUserExplains()).length;
+  el.textContent = `個人詳解筆記：${count} 題`;
+}
+
+function saveUserExplain(key, { note = "", options = [] } = {}) {
+  const map = loadUserExplains();
+  const cleanNote = String(note || "").trim();
+  const cleanOpts = Array.from({ length: 4 }, (_, idx) => String(options[idx] || "").trim());
+  if (!cleanNote && !cleanOpts.some(Boolean)) {
+    delete map[key];
+  } else {
+    map[key] = { note: cleanNote, options: cleanOpts, updatedAt: new Date().toISOString() };
+  }
+  localStorage.setItem("userExplains", JSON.stringify(map));
+  refreshUserExplainCount();
+  renderWrongBook();
+}
+
+function saveExplainFromEditor(editorEl, q, key) {
+  const noteVal = editorEl?.querySelector?.(".explain-note-input")?.value || "";
+  const canonicalOpts = ["", "", "", ""];
+  editorEl?.querySelectorAll?.(".explain-opt-input")?.forEach((inp) => {
+    const dispIdx = +inp.dataset?.dispIdx;
+    if (Number.isNaN(dispIdx)) return;
+    const origIdx = q?._optOrder ? q._optOrder[dispIdx] : dispIdx;
+    if (origIdx >= 0 && origIdx < 4) canonicalOpts[origIdx] = inp.value || "";
+  });
+  saveUserExplain(key, { note: noteVal, options: canonicalOpts });
+}
+
 function findLoadedQuestion(item) {
   const key = getQKey(item);
   if (customBank) return customBank.find((q) => getQKey(q) === key) || null;
@@ -1671,6 +1782,7 @@ function removeWrongQuestion(key) {
 
 function renderWrongBook() {
   const list = loadWrongBook();
+  refreshUserExplainCount();
   $("wrongSection")?.classList.toggle("is-empty", !list.length);
   if ($("navWrongBadge")) {
     $("navWrongBadge").hidden = !list.length;
@@ -1712,20 +1824,23 @@ function renderWrongBook() {
     const key = getQKey(q);
     const source = [q.exam, q.subject, q.num ? `第 ${q.num} 題` : ""].filter(Boolean).join("・") || "自訂題庫";
     const ansIndices = q.answers || [q.answer];
+    const ue = getUserExplain(q);
+    const hasAnyUserNote = Boolean(ue && (ue.note || ue.options?.some(Boolean)));
     return `
-      <div class="wrong-card">
+      <div class="wrong-card" data-key="${esc(key)}">
         <div class="wrong-meta">
-          <span>${esc(source)}｜錯 ${q.wrongCount || 1} 次${q.lastTime ? `｜${esc(q.lastTime)}` : ""}</span>
+          <span>${esc(source)}｜錯 ${q.wrongCount || 1} 次${q.lastTime ? `｜${esc(q.lastTime)}` : ""}${hasAnyUserNote ? '<span class="note-badge">已附詳解</span>' : ""}</span>
           <div class="wrong-meta-actions">
             <button type="button" class="gemini-btn wrong-gemini" data-key="${esc(key)}" data-target="aiMode">問問 Gemini（網頁搜尋）</button>
             <button type="button" class="gemini-btn secondary wrong-gemini" data-key="${esc(key)}" data-target="geminiApp">複製題目到 Gemini App</button>
+            <button type="button" class="secondary wrong-edit-explain" data-key="${esc(key)}">${hasAnyUserNote ? "📝 編輯詳解" : "📝 新增詳解"}</button>
             <button type="button" class="secondary wrong-remove" data-key="${esc(key)}">移出</button>
           </div>
         </div>
         <div class="q-title">${fmt(q.q)}</div>
         ${q.options.map((opt, j) => {
           const isAns = ansIndices.includes(j);
-          const noteText = q.optionExplains?.[j];
+          const noteText = getMergedOptionExplain(q, j);
           return `
             <div class="wrong-opt ${isAns ? "opt-correct" : ""}">
               <span class="opt-text">(${"ABCDEFGH"[j]}) ${fmt(opt)}</span>
@@ -1733,6 +1848,8 @@ function renderWrongBook() {
             </div>`;
         }).join("")}
         ${q.explain ? `<p class="explain">${esc(q.explain)}</p>` : ""}
+        ${ue?.note ? `<div class="user-note-box"><div class="user-note-head">📝 我的詳解筆記</div>${esc(ue.note)}</div>` : ""}
+        ${buildExplainEditorHtml(q, key, { showEditor: false })}
       </div>`;
   }).join("");
 }
@@ -1933,6 +2050,42 @@ $("clearWrong").onclick = async () => {
 };
 
 $("wrongList").onclick = async (e) => {
+  const editBtn = e.target.closest(".wrong-edit-explain");
+  if (editBtn) {
+    const card = editBtn.closest(".wrong-card");
+    const editor = card?.querySelector(".explain-editor");
+    if (editor) {
+      editor.hidden = !editor.hidden;
+      if (!editor.hidden) editor.querySelector(".explain-note-input")?.focus();
+    }
+    return;
+  }
+  const saveBtn = e.target.closest(".save-explain-btn");
+  if (saveBtn) {
+    const editor = saveBtn.closest(".explain-editor");
+    const key = saveBtn.dataset.key;
+    const q = loadWrongBook().find((item) => getQKey(item) === key);
+    if (editor && key) {
+      saveExplainFromEditor(editor, q, key);
+      showNotice("已儲存詳解筆記", "ok", 2200);
+    }
+    return;
+  }
+  const clearNoteBtn = e.target.closest(".clear-explain-btn");
+  if (clearNoteBtn) {
+    const key = clearNoteBtn.dataset.key;
+    if (key) {
+      saveUserExplain(key, { note: "", options: [] });
+      showNotice("已清除此題詳解筆記", "info", 2200);
+    }
+    return;
+  }
+  const cancelNoteBtn = e.target.closest(".cancel-explain-btn");
+  if (cancelNoteBtn) {
+    const editor = cancelNoteBtn.closest(".explain-editor");
+    if (editor) editor.hidden = true;
+    return;
+  }
   const gemBtn = e.target.closest(".wrong-gemini");
   if (gemBtn) {
     let q = loadWrongBook().find((item) => getQKey(item) === gemBtn.dataset.key);
@@ -2067,6 +2220,45 @@ $("quiz").onclick = (e) => {
     applyReviewFilter(filterBtn.dataset.filter);
     return;
   }
+  const editNoteBtn = e.target.closest(".edit-explain-btn");
+  if (editNoteBtn) {
+    const idx = +editNoteBtn.dataset.qidx;
+    const editor = $(`q${idx}`)?.querySelector(".explain-editor");
+    if (editor) {
+      editor.hidden = !editor.hidden;
+      if (!editor.hidden) editor.querySelector(".explain-note-input")?.focus();
+    }
+    return;
+  }
+  const saveNoteBtn = e.target.closest(".save-explain-btn");
+  if (saveNoteBtn) {
+    const idx = +saveNoteBtn.dataset.qidx;
+    const q = picked[idx];
+    const editor = saveNoteBtn.closest(".explain-editor");
+    if (q && editor) {
+      saveExplainFromEditor(editor, q, getQKey(q.rawQ || q));
+      renderRevealedExplainSection(q, idx);
+      showNotice("已儲存詳解筆記", "ok", 2200);
+    }
+    return;
+  }
+  const clearNoteBtn = e.target.closest(".clear-explain-btn");
+  if (clearNoteBtn) {
+    const idx = +clearNoteBtn.dataset.qidx;
+    const q = picked[idx];
+    if (q) {
+      saveUserExplain(getQKey(q.rawQ || q), { note: "", options: [] });
+      renderRevealedExplainSection(q, idx);
+      showNotice("已清除此題詳解筆記", "info", 2200);
+    }
+    return;
+  }
+  const cancelNoteBtn = e.target.closest(".cancel-explain-btn");
+  if (cancelNoteBtn) {
+    const editor = cancelNoteBtn.closest(".explain-editor");
+    if (editor) editor.hidden = true;
+    return;
+  }
   const btn = e.target.closest(".gemini-btn");
   if (!btn) return;
   const q = picked[+btn.dataset.qidx];
@@ -2160,14 +2352,31 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
   });
 }
 
+function syncCheckModeUI() {
+  const isInstant = Boolean($("instantExplain")?.checked);
+  $("checkModeGroup")?.querySelectorAll?.(".mode-choice-btn")?.forEach((btn) => {
+    btn.setAttribute?.("aria-pressed", String(btn.dataset?.instant === (isInstant ? "1" : "0")));
+  });
+}
+
 $("noRepeatMode").value = localStorage.getItem("noRepeatMode") || "paper";
 $("noRepeatHours").value = localStorage.getItem("noRepeatHours") || "12";
 if ($("instantExplain")) {
   $("instantExplain").checked = localStorage.getItem("instantExplain") !== "0";
   $("instantExplain").onchange = () => {
     localStorage.setItem("instantExplain", $("instantExplain").checked ? "1" : "0");
+    syncCheckModeUI();
   };
 }
+if ($("checkModeGroup")) {
+  $("checkModeGroup").onclick = (e) => {
+    const btn = e.target.closest(".mode-choice-btn");
+    if (!btn || !$("instantExplain")) return;
+    $("instantExplain").checked = btn.dataset?.instant !== "0";
+    $("instantExplain").onchange?.();
+  };
+}
+syncCheckModeUI();
 $("noRepeatMode").onchange = () => {
   localStorage.setItem("noRepeatMode", $("noRepeatMode").value);
   updateRepeatInfo();
@@ -2398,11 +2607,71 @@ if ($("quickScenarios")) {
       if ($("mixOptions")) $("mixOptions").checked = true;
     }
     syncCountPresetUI();
+    syncCheckModeUI();
     startQuiz("normal");
   };
 }
 if ($("wrongSubjectFilter")) {
   $("wrongSubjectFilter").onchange = () => renderWrongBook();
+}
+if ($("exportExplainsBtn")) {
+  $("exportExplainsBtn").onclick = () => {
+    const data = loadUserExplains();
+    const count = Object.keys(data).length;
+    if (!count) return showNotice("目前尚無個人詳解筆記可匯出", "warn");
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `ot-exam-explains-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL?.(url);
+    showNotice(`已匯出 ${count} 題詳解筆記`, "ok");
+  };
+}
+if ($("importExplainsFile")) {
+  $("importExplainsFile").onchange = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("格式須為 JSON 物件");
+      }
+      const map = loadUserExplains();
+      let imported = 0;
+      for (const [k, v] of Object.entries(parsed)) {
+        if (!k || !v) continue;
+        if (Array.isArray(v)) {
+          const cleanOpts = Array.from({ length: 4 }, (_, idx) => String(v[idx] || "").trim());
+          if (cleanOpts.some(Boolean)) {
+            map[k] = { note: map[k]?.note || "", options: cleanOpts, updatedAt: new Date().toISOString() };
+            imported++;
+          }
+        } else if (typeof v === "object") {
+          const cleanNote = String(v.note || "").trim();
+          const cleanOpts = Array.from({ length: 4 }, (_, idx) => String(v.options?.[idx] || "").trim());
+          if (cleanNote || cleanOpts.some(Boolean)) {
+            map[k] = { note: cleanNote, options: cleanOpts, updatedAt: v.updatedAt || new Date().toISOString() };
+            imported++;
+          }
+        }
+      }
+      localStorage.setItem("userExplains", JSON.stringify(map));
+      refreshUserExplainCount();
+      renderWrongBook();
+      picked.forEach((q, idx) => {
+        if (q._revealed) renderRevealedExplainSection(q, idx);
+      });
+      showNotice(`已匯入並合併 ${imported} 題詳解筆記`, "ok");
+    } catch (err) {
+      showNotice(`匯入詳解失敗：${err?.message || err}`, "err");
+    } finally {
+      e.target.value = "";
+    }
+  };
 }
 
 initMotionController();

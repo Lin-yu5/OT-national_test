@@ -252,10 +252,13 @@ function createAppHarness({ initialStorage = {}, hasSwController = false, popupA
 
 async function testChunksAndDecompression() {
   const man = JSON.parse(fs.readFileSync("data/manifest.json", "utf8"));
-  assert.strictEqual(man.exams.length, 10);
+  assert.strictEqual(man.exams.length, 26);
   assert.strictEqual(man.subjects.length, 6);
-  assert.strictEqual(man.total, 4800);
-  assert.strictEqual(man.chunks.length, 60);
+  assert.strictEqual(man.total, 12480);
+  assert.strictEqual(man.chunks.length, 156);
+  assert(man.exams.includes("100年第一次") && man.exams.includes("100年第二次"));
+  assert(man.exams.includes("108年第一次") && man.exams.includes("108年第二次"));
+  assert(man.exams.includes("110年") && man.exams.includes("115年"));
 
   let total = 0;
   for (const c of man.chunks) {
@@ -266,7 +269,7 @@ async function testChunksAndDecompression() {
     assert.strictEqual(arr.length, c.count);
     total += arr.length;
   }
-  assert.strictEqual(total, 4800);
+  assert.strictEqual(total, 12480);
 }
 
 async function testServiceWorker() {
@@ -334,7 +337,7 @@ async function testLazySamplingAndFallbackCap() {
 
   // Single scope loads 1 chunk
   h.fetchedUrls.length = 0;
-  h.getEl("exam").value = "115年第二次";
+  h.getEl("exam").value = "115年";
   h.getEl("subject").value = "心理障礙職能治療學";
   h.getEl("count").value = "5";
   await h.ctx.startQuiz("normal");
@@ -356,20 +359,20 @@ async function testLazySamplingAndFallbackCap() {
   assert.strictEqual(vm.runInNewContext("picked.length", h.ctx), 10);
 
   // Fallback loop cap: when count=1 hits only a 2-question 承上題 group in a chunk, stops after <= 2 chunks total
-  const s3 = JSON.parse(zlib.gunzipSync(fs.readFileSync("data/chunks/115-2_s3.json.gz")).toString("utf8"));
+  const s3 = JSON.parse(zlib.gunzipSync(fs.readFileSync("data/chunks/115_s3.json.gz")).toString("utf8"));
   const gIdx = s3.findIndex((q) => /[承呈同依]上題/.test(q.q));
   assert(gIdx > 0);
   const seenOnlyGroupUnseen = {};
   for (const c of vm.runInNewContext("manifest.chunks", h.ctx)) {
     for (let num = 1; num <= c.count; num++) {
-      if (c.file === "115-2_s3.json.gz" && (num === s3[gIdx - 1].num || num === s3[gIdx].num)) continue;
+      if (c.file === "115_s3.json.gz" && (num === s3[gIdx - 1].num || num === s3[gIdx].num)) continue;
       seenOnlyGroupUnseen[`${c.exam}||${c.subject}||${num}`] = Date.now();
     }
   }
   const hCap = createAppHarness({ initialStorage: { seenQuestions: JSON.stringify(seenOnlyGroupUnseen) } });
   await hCap.waitReady();
   hCap.fetchedUrls.length = 0;
-  hCap.getEl("exam").value = "115年第二次";
+  hCap.getEl("exam").value = "115年";
   hCap.getEl("subject").value = "心理障礙職能治療學";
   hCap.getEl("count").value = "1";
   await hCap.ctx.startQuiz("normal");
@@ -380,7 +383,7 @@ async function testLazySamplingAndFallbackCap() {
 async function testBlankSubmitAndRaces() {
   const h = createAppHarness({ initialStorage: { instantExplain: "0" } });
   await h.waitReady();
-  h.getEl("exam").value = "115年第二次";
+  h.getEl("exam").value = "115年";
   h.getEl("subject").value = "心理障礙職能治療學";
   h.getEl("count").value = "3";
 
@@ -430,7 +433,7 @@ async function testStatsAndTrends() {
     initialStorage: {
       instantExplain: "0",
       examHistory: JSON.stringify([
-        { time: "t2", subject: "115年第二次・心理障礙職能治療學", correct: 2, total: 5, pct: 40 },
+        { time: "t2", subject: "115年・心理障礙職能治療學", correct: 2, total: 5, pct: 40 },
         { time: "t1", subject: "全部", correct: 5, total: 10, pct: 50 },
         { time: "t0", subject: "[錯題] 生理障礙職能治療學", correct: 4, total: 5, pct: 80 },
       ]),
@@ -465,28 +468,28 @@ async function testStatsAndTrends() {
 }
 
 async function testPwaAndPopupFallback() {
-  // Without SW controller: downloadAllChunksOffline puts 60 chunks once each
+  // Without SW controller: downloadAllChunksOffline puts 156 chunks once each
   const hNoCtrl = createAppHarness({ hasSwController: false });
   await hNoCtrl.waitReady();
   assert.strictEqual(hNoCtrl.getRegisteredSw(), "./sw.js");
   hNoCtrl.appCaches.resetPutCount();
   await hNoCtrl.getEl("offlineCacheBtn").onclick();
-  assert.strictEqual(hNoCtrl.appCaches.putCount, 60);
-  assert.strictEqual(hNoCtrl.getEl("offlineCacheBtn").textContent, "離線題庫已就緒（60/60）");
+  assert.strictEqual(hNoCtrl.appCaches.putCount, 156);
+  assert.strictEqual(hNoCtrl.getEl("offlineCacheBtn").textContent, "離線題庫已就緒（156/156）");
 
   // Offline startQuiz succeeds from cache; uncached shows offline notice
   hNoCtrl.setOnline(false);
   vm.runInNewContext("chunkCache.clear()", hNoCtrl.ctx);
-  hNoCtrl.getEl("exam").value = "115年第二次";
+  hNoCtrl.getEl("exam").value = "115年";
   hNoCtrl.getEl("subject").value = "心理障礙職能治療學";
   await hNoCtrl.ctx.startQuiz("normal");
   assert.strictEqual(vm.runInNewContext("picked.length", hNoCtrl.ctx), 5);
 
   await (await hNoCtrl.appCaches.open("ot-exam-data-v1")).delete(
-    hNoCtrl.ctx.resolveAppUrl(hNoCtrl.ctx.getChunkUrl(vm.runInNewContext('chunkByPair.get("108年第一次||生理障礙職能治療學")', hNoCtrl.ctx)))
+    hNoCtrl.ctx.resolveAppUrl(hNoCtrl.ctx.getChunkUrl(vm.runInNewContext('chunkByPair.get("110年||生理障礙職能治療學")', hNoCtrl.ctx)))
   );
   vm.runInNewContext("chunkCache.clear()", hNoCtrl.ctx);
-  hNoCtrl.getEl("exam").value = "108年第一次";
+  hNoCtrl.getEl("exam").value = "110年";
   hNoCtrl.getEl("subject").value = "生理障礙職能治療學";
   await hNoCtrl.ctx.startQuiz("normal");
   assert(hNoCtrl.getEl("noticeBar").innerHTML.includes("離線下載全題庫"));
@@ -500,7 +503,7 @@ async function testPwaAndPopupFallback() {
 
   // Popup-blocked window.open shows fallback link in noticeBar
   await hCtrl.ctx.askGeminiWithQuestion({
-    exam: "115年第二次",
+    exam: "115年",
     subject: "心理障礙職能治療學",
     num: 1,
     q: "測試題幹",
@@ -523,7 +526,7 @@ async function testFirstTimeUiDefaults() {
   await h.waitReady();
 
   // Friendly bank label and hidden resetBank when using built-in bank
-  assert(h.getEl("bankInfo").textContent.includes("歷屆國考題庫（108–115 年，共 4,800 題）"));
+  assert(h.getEl("bankInfo").textContent.includes("歷屆國考題庫（100–115 年，共 12,480 題）"));
   assert.strictEqual(h.getEl("resetBank").hidden, true);
 
   // Calm empty wrong-book state
@@ -541,7 +544,7 @@ async function testFirstTimeUiDefaults() {
   await h.ctx.loadBank();
   assert.strictEqual(h.getEl("resetBank").hidden, false);
 
-  h.ctx.addWrongQuestion({ exam: "115年第二次", subject: "心理障礙職能治療學", num: 1, q: "錯題", options: ["A", "B"], answer: 0 });
+  h.ctx.addWrongQuestion({ exam: "115年", subject: "心理障礙職能治療學", num: 1, q: "錯題", options: ["A", "B"], answer: 0 });
   h.ctx.renderWrongBook();
   assert(!h.getEl("wrongSection").classList.contains("is-empty"));
   assert.strictEqual(h.getEl("wrongActions").hidden, false);
@@ -553,7 +556,7 @@ async function testInstantExplainMode() {
   await h.waitReady();
   assert.strictEqual(h.getEl("instantExplain").checked, true);
 
-  h.getEl("exam").value = "115年第二次";
+  h.getEl("exam").value = "115年";
   h.getEl("subject").value = "心理障礙職能治療學";
   h.getEl("count").value = "3";
   await h.ctx.startQuiz("normal");
@@ -631,7 +634,7 @@ async function testInstantExplainMode() {
   const hOff = createAppHarness({ initialStorage: { instantExplain: "0" } });
   await hOff.waitReady();
   assert.strictEqual(hOff.getEl("instantExplain").checked, false);
-  hOff.getEl("exam").value = "115年第二次";
+  hOff.getEl("exam").value = "115年";
   hOff.getEl("subject").value = "心理障礙職能治療學";
   hOff.getEl("count").value = "2";
   await hOff.ctx.startQuiz("normal");
@@ -659,7 +662,7 @@ async function testFocusModeAndThemeToggle() {
   assert.strictEqual(h.colorMeta.content, "light dark");
 
   // 2. Focus mode navigation, view toggle, and keyboard shortcuts
-  h.getEl("exam").value = "115年第二次";
+  h.getEl("exam").value = "115年";
   h.getEl("subject").value = "心理障礙職能治療學";
   h.getEl("count").value = "3";
   await h.ctx.startQuiz("normal");
@@ -704,8 +707,8 @@ async function testWorkbenchAndExamTools() {
   assert.strictEqual(h.getEl("paneLauncher").hidden, false);
 
   // 2. Wrong book subject filter
-  h.ctx.addWrongQuestion({ exam: "115年第二次", subject: "心理障礙職能治療學", num: 1, q: "心障錯題", options: ["A", "B"], answer: 0 });
-  h.ctx.addWrongQuestion({ exam: "115年第二次", subject: "生理障礙職能治療學", num: 2, q: "生障錯題", options: ["A", "B"], answer: 1 });
+  h.ctx.addWrongQuestion({ exam: "115年", subject: "心理障礙職能治療學", num: 1, q: "心障錯題", options: ["A", "B"], answer: 0 });
+  h.ctx.addWrongQuestion({ exam: "115年", subject: "生理障礙職能治療學", num: 2, q: "生障錯題", options: ["A", "B"], answer: 1 });
   h.getEl("wrongSubjectFilter").value = "心理障礙職能治療學";
   h.ctx.renderWrongBook();
   assert(h.getEl("wrongList").innerHTML.includes("心障錯題"));
@@ -713,7 +716,7 @@ async function testWorkbenchAndExamTools() {
   assert.strictEqual(h.getEl("navWrongBadge").textContent, "2");
 
   // 3. Page-5 mode, flagging, option elimination, and post-exam review filter
-  h.getEl("exam").value = "115年第二次";
+  h.getEl("exam").value = "115年";
   h.getEl("subject").value = "心理障礙職能治療學";
   h.getEl("count").value = "7";
   await h.ctx.startQuiz("normal");
@@ -774,12 +777,62 @@ async function testWorkbenchAndExamTools() {
   vm.runInNewContext("manifest = null; chunkCache.clear();", hLocal.ctx);
   await hLocal.ctx.loadBank();
   assert.strictEqual(hLocal.fetchedUrls.length, 0);
-  assert(hLocal.getEl("exam").options.includes("115年第二次"));
+  assert(hLocal.getEl("exam").options.includes("115年"));
   assert(hLocal.getEl("subject").options.includes("心理障礙職能治療學"));
   hLocal.getEl("count").value = "3";
   await hLocal.ctx.startQuiz("normal");
   assert.strictEqual(hLocal.fetchedUrls.length, 0);
   assert.strictEqual(vm.runInNewContext("picked.length", hLocal.ctx), 3);
+
+  // 6. Check-mode group toggle & offline user explanation notebook (including shuffled option mapping & JSON import)
+  const hNotes = createAppHarness({ initialStorage: { instantExplain: "1" } });
+  await hNotes.waitReady();
+  hNotes.getEl("checkModeGroup").onclick({ target: { closest: () => ({ dataset: { instant: "0" } }) } });
+  assert.strictEqual(hNotes.getEl("instantExplain").checked, false);
+  assert.strictEqual(hNotes.store.get("instantExplain"), "0");
+  hNotes.getEl("checkModeGroup").onclick({ target: { closest: () => ({ dataset: { instant: "1" } }) } });
+  assert.strictEqual(hNotes.getEl("instantExplain").checked, true);
+
+  hNotes.getEl("mixOptions").checked = true;
+  hNotes.getEl("exam").value = "115年";
+  hNotes.getEl("subject").value = "心理障礙職能治療學";
+  hNotes.getEl("count").value = "1";
+  await hNotes.ctx.startQuiz("normal");
+  const pickedNote = vm.runInNewContext("picked", hNotes.ctx);
+  const qItem = pickedNote[0];
+  const canonicalKey = hNotes.ctx.getQKey(qItem.rawQ);
+  const fakeEditor = {
+    querySelector: (s) => (s === ".explain-note-input" ? { value: "核心考點筆記" } : null),
+    querySelectorAll: (s) => (s === ".explain-opt-input" ? [
+      { dataset: { dispIdx: "0" }, value: "顯示選項A說明" },
+      { dataset: { dispIdx: "1" }, value: "" },
+      { dataset: { dispIdx: "2" }, value: "" },
+      { dataset: { dispIdx: "3" }, value: "" },
+    ] : []),
+  };
+  hNotes.ctx.saveExplainFromEditor(fakeEditor, qItem, canonicalKey);
+  const savedNotes = JSON.parse(hNotes.store.get("userExplains"));
+  assert.strictEqual(savedNotes[canonicalKey].note, "核心考點筆記");
+  assert.strictEqual(savedNotes[canonicalKey].options[qItem._optOrder[0]], "顯示選項A說明");
+
+  hNotes.ctx.revealQuestionResult(qItem, 0, qItem.answer);
+  assert(hNotes.getEl("q0").querySelector(".explain").innerHTML.includes("核心考點筆記"));
+  assert.strictEqual(hNotes.getEl("q0").querySelectorAll("label.opt-item")[0].querySelector(".opt-note").hidden, false);
+
+  hNotes.ctx.addWrongQuestion(qItem.rawQ);
+  hNotes.ctx.renderWrongBook();
+  assert(hNotes.getEl("wrongList").innerHTML.includes("已附詳解"));
+  assert(hNotes.getEl("wrongList").innerHTML.includes("核心考點筆記"));
+  assert.strictEqual(hNotes.getEl("userExplainCount").textContent, "個人詳解筆記：1 題");
+
+  // Import array-format option-explains JSON
+  await hNotes.getEl("importExplainsFile").onchange({
+    target: {
+      files: [{ text: async () => JSON.stringify({ "115年||心理障礙職能治療學||99": ["A詳解", "B詳解", "", ""] }) }],
+      value: "x",
+    },
+  });
+  assert.strictEqual(hNotes.getEl("userExplainCount").textContent, "個人詳解筆記：2 題");
 }
 
 (async () => {

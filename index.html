@@ -75,7 +75,7 @@
       </nav>
 
       <div class="rail-footer">
-        <p class="rail-meta">108–115 年考畢試題<br/>臨床測驗工作台</p>
+        <p class="rail-meta">100–115 年考畢試題<br/>臨床測驗工作台</p>
       </div>
     </aside>
 
@@ -88,7 +88,7 @@
               <span class="panel-kicker">EXAM LAUNCHER</span>
               <h2>試題抽題與模擬設定</h2>
             </div>
-            <span class="status-tag">108–115 年考畢</span>
+            <span class="status-tag">100–115 年考畢</span>
           </header>
 
           <div class="scenario-bar" id="quickScenarios" aria-label="快速測驗情境">
@@ -129,7 +129,20 @@
               </div>
             </label>
             <div class="launcher-cta">
-              <label class="inline instant-toggle"><input id="instantExplain" type="checkbox" checked /> 作答後立即顯示解析</label>
+              <div class="check-mode-wrap">
+                <span class="check-mode-label">對答案方式</span>
+                <div id="checkModeGroup" class="check-mode-group" role="group" aria-label="對答案方式">
+                  <button type="button" class="secondary mode-choice-btn" data-instant="1" aria-pressed="true">
+                    <strong>每題答完立即對答案</strong>
+                    <small>單題練習・即時看對錯</small>
+                  </button>
+                  <button type="button" class="secondary mode-choice-btn" data-instant="0" aria-pressed="false">
+                    <strong>做完交卷後一次對答案</strong>
+                    <small>模擬考卷・統一批改</small>
+                  </button>
+                </div>
+                <input id="instantExplain" type="checkbox" checked class="sr-only-checkbox" aria-hidden="true" tabindex="-1" />
+              </div>
               <button id="start" class="primary-cta">依設定開始抽題</button>
             </div>
           </div>
@@ -213,6 +226,13 @@
               <button id="toggleWrongList" type="button" class="secondary" hidden>檢視錯題清單</button>
               <label class="inline"><input id="autoRemoveWrong" type="checkbox" /> 答對自動移出</label>
               <button id="clearWrong" type="button" class="secondary" hidden>清空錯題簿</button>
+            </div>
+          </div>
+          <div id="wrongNoteTools" class="wrong-note-tools">
+            <span id="userExplainCount" class="wrong-note-count">個人詳解筆記：0 題</span>
+            <div class="wrong-note-actions">
+              <button type="button" id="exportExplainsBtn" class="secondary">匯出詳解筆記 (JSON)</button>
+              <label class="file">匯入詳解筆記<input id="importExplainsFile" type="file" accept=".json,application/json" hidden /></label>
             </div>
           </div>
           <div id="wrongList" hidden></div>

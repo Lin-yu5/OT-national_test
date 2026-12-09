@@ -1,4 +1,5 @@
 const crypto = require("crypto");
+const { execFileSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const zlib = require("zlib");
@@ -535,6 +536,124 @@ function extractImages(objs, code, jpxQueue) {
   return imgTags;
 }
 
+function readPdfLiteralString(s, startIdx) {
+  let i = startIdx + 1;
+  let depth = 1;
+  let raw = "";
+  while (i < s.length && depth > 0) {
+    const ch = s[i];
+    if (ch === "\\") {
+      raw += s.slice(i, i + 2);
+      i += 2;
+    } else if (ch === "(") {
+      depth++;
+      raw += ch;
+      i++;
+    } else if (ch === ")") {
+      depth--;
+      if (depth > 0) raw += ch;
+      i++;
+    } else {
+      raw += ch;
+      i++;
+    }
+  }
+  return { raw, next: i };
+}
+
+function tokenizePdfStream(s) {
+  const tokens = [];
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch <= " ") { i++; continue; }
+    if (ch === "%") {
+      while (i < s.length && s[i] !== "\n" && s[i] !== "\r") i++;
+      continue;
+    }
+    if (ch === "(") {
+      const res = readPdfLiteralString(s, i);
+      tokens.push({ type: "str", raw: res.raw });
+      i = res.next;
+      continue;
+    }
+    if (ch === "<") {
+      if (s[i + 1] === "<") {
+        let depth = 1;
+        i += 2;
+        while (i < s.length && depth > 0) {
+          if (s[i] === "(") i = readPdfLiteralString(s, i).next;
+          else if (s[i] === "<" && s[i + 1] === "<") { depth++; i += 2; }
+          else if (s[i] === ">" && s[i + 1] === ">") { depth--; i += 2; }
+          else i++;
+        }
+        continue;
+      }
+      const end = s.indexOf(">", i + 1);
+      if (end === -1) break;
+      tokens.push({ type: "hex", val: s.slice(i + 1, end).replace(/\s+/g, "") });
+      i = end + 1;
+      continue;
+    }
+    if (ch === "[") {
+      const items = [];
+      i++;
+      while (i < s.length && s[i] !== "]") {
+        if (s[i] <= " ") { i++; continue; }
+        if (s[i] === "(") {
+          const res = readPdfLiteralString(s, i);
+          items.push({ type: "str", raw: res.raw });
+          i = res.next;
+        } else if (s[i] === "<") {
+          const end = s.indexOf(">", i + 1);
+          if (end === -1) break;
+          items.push({ type: "hex", val: s.slice(i + 1, end).replace(/\s+/g, "") });
+          i = end + 1;
+        } else {
+          let j = i;
+          while (j < s.length && s[j] > " " && !"()<>[]/".includes(s[j])) j++;
+          if (j === i) j++;
+          i = j;
+        }
+      }
+      if (s[i] === "]") i++;
+      tokens.push({ type: "arr", items });
+      continue;
+    }
+    if (ch === "/") {
+      let j = i + 1;
+      while (j < s.length && s[j] > " " && !"()<>[]/%".includes(s[j])) j++;
+      tokens.push({ type: "name", val: s.slice(i + 1, j) });
+      i = j;
+      continue;
+    }
+    let j = i;
+    while (j < s.length && s[j] > " " && !"()<>[]/%".includes(s[j])) j++;
+    if (j === i) { i++; continue; }
+    const word = s.slice(i, j);
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(word)) {
+      tokens.push({ type: "num", val: parseFloat(word) });
+    } else if (word === "BI") {
+      const idMatch = s.slice(j).match(/\bID[\r\n ]/);
+      if (idMatch) {
+        let k = j + idMatch.index + idMatch[0].length;
+        if (s[k - 1] === "\r" && s[k] === "\n") k++;
+        const eiMatch = s.slice(k).match(/[\r\n\s]EI(?=[\r\n\s]|$)/);
+        if (eiMatch) {
+          i = k + eiMatch.index + 3;
+          tokens.push({ type: "op", val: "BI_IMAGE" });
+          continue;
+        }
+      }
+      tokens.push({ type: "op", val: word });
+    } else {
+      tokens.push({ type: "op", val: word });
+    }
+    i = j;
+  }
+  return tokens;
+}
+
 function extractQuestionText(filePath, code, jpxQueue) {
   const objs = parsePdfObjects(filePath);
   const fontObjToCmap = buildFontCmaps(objs);
@@ -575,72 +694,109 @@ function extractQuestionText(filePath, code, jpxQueue) {
     for (const im of xDictStr.matchAll(/\/(X\d+|Image\d+|Im\d+|I\d+|R\d+)\s+(\d+)\s+0\s+R/g)) localImgs[im[1]] = im[2];
 
     let ctm = [1, 0, 0, 1, 0, 0], stack = [];
-    let curFont = null, tmMat = [1, 0, 0, 1, 0, 0];
+    let curFont = null, tmMat = [1, 0, 0, 1, 0, 0], tlmMat = [1, 0, 0, 1, 0, 0], textLeading = 0;
     const pageItems = [];
     const seen = new Set();
-    const tokRe = /\b(q|Q)\b|([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+(cm|Tm)|([\d.-]+)\s+([\d.-]+)\s+Td|\/(F\d+|R\d+)\s+[\d.]+\s+Tf|<([0-9A-Fa-f]+)>\s*Tj|\(((?:\\.|[^\\()])*)\)\s*Tj|\[((?:\((?:\\.|[^\\()])*\)|[^\]])+)\]\s*TJ|\/(X\d+|Image\d+|Im\d+|I\d+|R\d+)\s+Do/g;
-    let tm;
-    while ((tm = tokRe.exec(contentStream))) {
-      if (tm[1] === "q") stack.push({ ctm: [...ctm], curFont });
-      else if (tm[1] === "Q") {
+    const pushText = (txt) => {
+      if (!txt || !txt.trim()) return;
+      const m = mulMat(tmMat, ctm);
+      const x = m[4], y = 842 - m[5];
+      const key = `${Math.round(x / 3)}_${Math.round(y / 3)}_${txt.trim()}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        pageItems.push({ x, y, txt });
+      }
+    };
+    const tokens = tokenizePdfStream(contentStream);
+    let args = [];
+    for (const tok of tokens) {
+      if (tok.type !== "op") {
+        args.push(tok);
+        continue;
+      }
+      const op = tok.val;
+      if (op === "q") stack.push({ ctm: [...ctm], curFont });
+      else if (op === "Q") {
         const s = stack.pop();
         ctm = s ? s.ctm : [1, 0, 0, 1, 0, 0];
         if (s) curFont = s.curFont;
-      }
-      else if (tm[8] === "cm") ctm = mulMat([+tm[2], +tm[3], +tm[4], +tm[5], +tm[6], +tm[7]], ctm);
-      else if (tm[8] === "Tm") tmMat = [+tm[2], +tm[3], +tm[4], +tm[5], +tm[6], +tm[7]];
-      else if (tm[9] !== undefined) tmMat = mulMat([1, 0, 0, 1, +tm[9], +tm[10]], tmMat);
-      else if (tm[11]) curFont = localFonts[tm[11]] ?? null;
-      else if (tm[12] || tm[13] !== undefined || tm[14]) {
-        let txt = "";
-        if (tm[14]) {
-          for (const hm of tm[14].matchAll(/<([0-9A-Fa-f]+)>|\(((?:\\.|[^\\()])*)\)/g)) {
-            txt += decodePdfText(hm[1], hm[2], curFont);
-          }
-        } else {
-          txt = decodePdfText(tm[12], tm[13], curFont);
+      } else if (op === "BT") {
+        tmMat = [1, 0, 0, 1, 0, 0];
+        tlmMat = [1, 0, 0, 1, 0, 0];
+      } else if (op === "cm" && args.length >= 6) {
+        const n = args.slice(-6).map((a) => a.val);
+        ctm = mulMat(n, ctm);
+      } else if (op === "Tm" && args.length >= 6) {
+        tmMat = args.slice(-6).map((a) => a.val);
+        tlmMat = [...tmMat];
+      } else if ((op === "Td" || op === "TD") && args.length >= 2) {
+        const tx = args[args.length - 2].val;
+        const ty = args[args.length - 1].val;
+        if (op === "TD") textLeading = -ty;
+        tlmMat = mulMat([1, 0, 0, 1, tx, ty], tlmMat);
+        tmMat = [...tlmMat];
+      } else if (op === "TL" && args.length >= 1) {
+        textLeading = args[args.length - 1].val;
+      } else if (op === "T*") {
+        tlmMat = mulMat([1, 0, 0, 1, 0, -textLeading], tlmMat);
+        tmMat = [...tlmMat];
+      } else if (op === "Tf" && args.length >= 2) {
+        const nameTok = args[args.length - 2];
+        if (nameTok?.type === "name") curFont = localFonts[nameTok.val] ?? null;
+      } else if ((op === "Tj" || op === "'") && args.length >= 1) {
+        if (op === "'") {
+          tlmMat = mulMat([1, 0, 0, 1, 0, -textLeading], tlmMat);
+          tmMat = [...tlmMat];
         }
-        if (txt) {
-          const m = mulMat(tmMat, ctm);
-          const x = m[4], y = 842 - m[5];
-          const key = `${Math.round(x / 3)}_${Math.round(y / 3)}_${txt.trim()}`;
-          if (!txt.trim() || !seen.has(key)) {
-            if (txt.trim()) seen.add(key);
-            pageItems.push({ x, y, txt });
+        const a = args[args.length - 1];
+        if (a?.type === "hex") pushText(decodePdfText(a.val, undefined, curFont));
+        else if (a?.type === "str") pushText(decodePdfText(undefined, a.raw, curFont));
+      } else if (op === "TJ" && args.length >= 1) {
+        const arr = args[args.length - 1];
+        if (arr?.type === "arr") {
+          let txt = "";
+          for (const item of arr.items) {
+            if (item.type === "hex") txt += decodePdfText(item.val, undefined, curFont);
+            else if (item.type === "str") txt += decodePdfText(undefined, item.raw, curFont);
           }
+          pushText(txt);
         }
-      } else if (tm[15]) {
-        const imgObjId = localImgs[tm[15]] || tm[15].replace(/^[XR]/, "");
+      } else if (op === "Do" && args.length >= 1) {
+        const nameTok = args[args.length - 1];
+        const imgName = nameTok?.type === "name" ? nameTok.val : "";
+        const imgObjId = localImgs[imgName] || imgName.replace(/^[XR]/, "");
         const tag = imgTags[imgObjId];
-        if (!tag) continue;
-        const isInlineImg = Math.abs(ctm[0]) > 0 && Math.abs(ctm[0]) <= 45 && Math.abs(ctm[3]) > 0 && Math.abs(ctm[3]) <= 24;
-        const finalTag = isInlineImg ? tag.replace(/^\[IMG:/, "[IMG_INLINE:") : tag;
-        const x = ctm[4];
-        const yTop = isInlineImg
-          ? 842 - (ctm[5] + ctm[3] * 0.25)
-          : (ctm[3] < 0 ? 842 - ctm[5] : 842 - (ctm[5] + ctm[3] * 0.5));
-        const key = `IMG_${imgObjId}_${Math.round(x)}_${Math.round(yTop)}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          pageItems.push({ x, y: yTop, txt: finalTag });
+        if (tag) {
+          const isInlineImg = Math.abs(ctm[0]) > 0 && Math.abs(ctm[0]) <= 45 && Math.abs(ctm[3]) > 0 && Math.abs(ctm[3]) <= 24;
+          const finalTag = isInlineImg ? tag.replace(/^\[IMG:/, "[IMG_INLINE:") : tag;
+          const x = ctm[4];
+          const yTop = isInlineImg
+            ? 842 - (ctm[5] + ctm[3] * 0.25)
+            : (ctm[3] < 0 ? 842 - ctm[5] : 842 - (ctm[5] + ctm[3] * 0.5));
+          const key = `IMG_${imgObjId}_${Math.round(x)}_${Math.round(yTop)}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            pageItems.push({ x, y: yTop, txt: finalTag });
+          }
         }
       }
+      args = [];
     }
 
     pageItems.sort((a, b) => a.y - b.y || a.x - b.x);
     const lineGroups = [];
     for (const it of pageItems) {
       const curGroup = lineGroups[lineGroups.length - 1];
-      if (!curGroup || it.y - curGroup[curGroup.length - 1].y > 6) {
+      if (!curGroup || it.y - curGroup[0].y > 7) {
         lineGroups.push([it]);
       } else {
         curGroup.push(it);
       }
     }
-    for (const grp of lineGroups) {
-      grp.sort((a, b) => a.x - b.x);
+    const emitSubGroup = (subGrp) => {
+      subGrp.sort((a, b) => a.x - b.x);
       let lastX = null, lastLen = 0, line = "";
-      for (const it of grp) {
+      for (const it of subGrp) {
         const t = it.txt.trim();
         if (t.length >= 3 && line.includes(t)) { lastX = it.x; lastLen = it.txt.length; continue; }
         if (lastX !== null && lastLen <= 6 && it.x - lastX > 22 && line && !line.endsWith(" ")) line += " ";
@@ -649,6 +805,24 @@ function extractQuestionText(filePath, code, jpxQueue) {
         lastLen = it.txt.length;
       }
       if (line.trim()) allLines.push(line.trim());
+    };
+    for (const grp of lineGroups) {
+      grp.sort((a, b) => a.x - b.x);
+      const optAnchors = grp.filter((it) => /^[A-D]\./.test(it.txt.trim()));
+      if (optAnchors.length >= 2) {
+        const splits = optAnchors.slice(1).map((a) => a.x - 4);
+        const buckets = Array.from({ length: splits.length + 1 }, () => []);
+        for (const it of grp) {
+          let bIdx = 0;
+          while (bIdx < splits.length && it.x >= splits[bIdx]) bIdx++;
+          buckets[bIdx].push(it);
+        }
+        for (const b of buckets) {
+          if (b.length) emitSubGroup(b);
+        }
+      } else {
+        emitSubGroup(grp);
+      }
     }
   }
   return allLines.join("\n");
@@ -734,7 +908,7 @@ function parseQuestions(text) {
   for (const l of lines) {
     if (/^(\d+\s*年|試分階段|代[\s　]*號|類科名稱|科目名稱|考試時間|※注意|※本試題)/.test(l)) continue;
     const nextNum = qs.length + (cur ? 2 : 1);
-    const qm = l.match(/^(\d{1,2})\.(.*)/);
+    const qm = /^\d+\.\d+%/.test(l) ? null : l.match(/^(\d{1,2})\.(.*)/);
     if (qm && +qm[1] === nextNum) {
       if (cur) qs.push(cur);
       cur = { num: +qm[1], q: "", options: [] };
@@ -764,7 +938,7 @@ function parseAnswers(text) {
       for (const ch of norm.slice(2)) if (/[A-D#]/.test(ch)) ans.push(ch);
     }
   }
-  const note = full2half((text.match(/備\s*註：([\s\S]*)/)?.[1] || "").trim());
+  const note = full2half((text.match(/備\s*註：([\s\S]*)/)?.[1] || "").replace(/\r?\n/g, "").trim());
   const modRules = {};
   if (note) {
     for (const m of note.matchAll(/第(\d+(?:[、，,及與或]\s*(?:第)?\d+)*)題(?:答([A-D或、，,及與\s]+?)(?:者)?(?:均)?給分|[^\d第]*(?:一律給分|均給分|送分))/g)) {
@@ -799,9 +973,84 @@ function collapseImgStrips(str) {
 const rowRe = /<UL class='link_3'><LI><table[^>]*><tr>\s*<td><div>([^<]+)<\/div><\/td>([\s\S]*?)<\/tr><\/table>/g;
 const EXPLAINS_PATH = path.join(BASE, "option-explains.json");
 
+const PY_MUPDF_SCRIPT = `
+import os, re, sys, pymupdf
+sys.stdout.reconfigure(encoding="utf-8")
+pdf_path, mode, img_prefix, img_dir = sys.argv[1:5]
+doc = pymupdf.open(pdf_path)
+if mode == "a":
+    print("\\n".join(pg.get_text("text") for pg in doc))
+    sys.exit(0)
+out_lines = []
+saved_xrefs = set()
+for pg in doc:
+    items = []
+    for block in pg.get_text("dict").get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            txt = "".join(sp.get("text", "") for sp in line.get("spans", []))
+            if txt.strip():
+                x0, y0 = line["bbox"][0], line["bbox"][1]
+                items.append((y0, x0, txt))
+    for info in pg.get_image_info(xrefs=True):
+        xref = info.get("xref", 0)
+        if not xref:
+            continue
+        x0, y0, x1, y1 = info["bbox"]
+        w, h = abs(x1 - x0), abs(y1 - y0)
+        fname = f"{img_prefix}_{xref}.png"
+        fpath = os.path.join(img_dir, fname)
+        if xref not in saved_xrefs and not os.path.exists(fpath):
+            pix = pymupdf.Pixmap(doc, xref)
+            if pix.n - pix.alpha > 3:
+                pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+            pix.save(fpath)
+            saved_xrefs.add(xref)
+        tag = f"[IMG_INLINE:{fname}]" if (w <= 45 and h <= 24) else f"[IMG:{fname}]"
+        items.append((y0, x0, tag))
+    items.sort(key=lambda it: (it[0], it[1]))
+    groups = []
+    for it in items:
+        if not groups or it[0] - groups[-1][0][0] > 7:
+            groups.append([it])
+        else:
+            groups[-1].append(it)
+    for grp in groups:
+        grp.sort(key=lambda it: it[1])
+        anchors = [it for it in grp if re.match(r"^[A-D]\\.", it[2].strip())]
+        if len(anchors) >= 2:
+            splits = [a[1] - 4 for a in anchors[1:]]
+            buckets = [[] for _ in range(len(splits) + 1)]
+            for it in grp:
+                bi = 0
+                while bi < len(splits) and it[1] >= splits[bi]:
+                    bi += 1
+                buckets[bi].append(it)
+            for b in buckets:
+                s = "".join(it[2] for it in b).strip()
+                if s:
+                    out_lines.append(s)
+        else:
+            s = "".join(it[2] for it in grp).strip()
+            if s:
+                out_lines.append(s)
+print("\\n".join(out_lines))
+`;
+
+// shortcut: 100-103020 PDFs use legacy pre-ToUnicode font encoding; relies on local Python PyMuPDF when JS parser yields < 80 items
+function extractWithPyMuPdf(filePath, mode, imgPrefix) {
+  return execFileSync("python", ["-c", PY_MUPDF_SCRIPT, filePath, mode, imgPrefix, IMG_DIR], {
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+}
+
 function makeExamSlug(exam, idx) {
   const m = String(exam || "").match(/^(\d+)年第([一二三四])次$/);
   if (m) return `${m[1]}-${{ 一: 1, 二: 2, 三: 3, 四: 4 }[m[2]]}`;
+  const y = String(exam || "").match(/^(\d+)年$/);
+  if (y) return y[1];
   return `e${idx}`;
 }
 
@@ -812,10 +1061,21 @@ function buildBank() {
   const allQuestions = [];
   const jpxQueue = [];
 
-  for (const htmlPath of findExamHtmls(BANK_ROOT)) {
+  const htmlPaths = findExamHtmls(BANK_ROOT);
+  const yearCounts = new Map();
+  for (const htmlPath of htmlPaths) {
+    const dirName = path.relative(BANK_ROOT, path.dirname(htmlPath)).split(path.sep)[0];
+    const yr = dirName.match(/^(\d+)年/)?.[1];
+    if (yr) yearCounts.set(yr, (yearCounts.get(yr) || 0) + 1);
+  }
+
+  for (const htmlPath of htmlPaths) {
     const htmlDir = path.dirname(htmlPath);
     const relParts = path.relative(BANK_ROOT, htmlDir).split(path.sep);
-    const exam = (relParts[0].match(/^\d+年第[一二三四]次/)?.[0]) || relParts[0];
+    const yrMatch = relParts[0].match(/^(\d+)年(第[一二三四]次)?/);
+    const exam = yrMatch
+      ? (yearCounts.get(yrMatch[1]) > 1 && yrMatch[2] ? `${yrMatch[1]}年${yrMatch[2]}` : `${yrMatch[1]}年`)
+      : relParts[0];
     const html = fs.readFileSync(htmlPath, "utf8");
 
     for (const rm of html.matchAll(rowRe)) {
@@ -829,8 +1089,17 @@ function buildBank() {
       if (!qPdf || !ansPdf || !examCode || !code) throw new Error(`Invalid row in ${htmlPath} for ${subject}`);
 
       const imgPrefix = `${examCode}_${code}`;
-      const qs = parseQuestions(extractQuestionText(path.join(htmlDir, qPdf), imgPrefix, jpxQueue));
-      const { ans, modRules } = parseAnswers(extractAnswerText(path.join(htmlDir, modPdf || ansPdf)));
+      const isBadQs = (list) => list.length < 80 || list.some((it) => !it.q.trim() || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(it.q + it.options.join("")));
+      let qs = parseQuestions(extractQuestionText(path.join(htmlDir, qPdf), imgPrefix, jpxQueue));
+      if (isBadQs(qs)) {
+        qs = parseQuestions(extractWithPyMuPdf(path.join(htmlDir, qPdf), "q", imgPrefix));
+      }
+      const ansPath = path.join(htmlDir, modPdf || ansPdf);
+      let ansRes = parseAnswers(extractAnswerText(ansPath));
+      if (ansRes.ans.length < 80) {
+        ansRes = parseAnswers(extractWithPyMuPdf(ansPath, "a", imgPrefix));
+      }
+      const { ans, modRules } = ansRes;
       if (qs.length !== 80 || ans.length !== 80) {
         throw new Error(`Count mismatch for ${exam} ${subject}: qs=${qs.length}, ans=${ans.length}`);
       }
@@ -841,12 +1110,14 @@ function buildBank() {
         const ch = ans[idx];
         const mod = modRules[num];
         if (ch === "#" && !mod) throw new Error(`${exam} ${subject} Q${num} marked # without MOD rule`);
+        // shortcut: 106020_33 Q79 options A-C are 1px BI inline scanlines; replace blank options if BI scanline stitcher is added later
+        const cleanOptions = item.options.map((o) => (o && o.trim()) ? o : "（原試卷為圖形選項，請參閱考選部原卷）");
         const qObj = {
           exam,
           subject,
           num,
           q: collapseImgStrips(TABLE_OVERRIDES[`${exam}||${subject}||${num}`] || item.q),
-          options: item.options.map(collapseImgStrips),
+          options: cleanOptions.map(collapseImgStrips),
           answer: mod ? mod.answers[0] : "ABCD".indexOf(ch),
           explain: mod ? mod.explain : "",
         };

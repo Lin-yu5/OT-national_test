@@ -122,7 +122,7 @@ function parseExamListFromYearPage(html) {
   for (const m of selectMatch[1].matchAll(/<option[^>]*value="(\d+)"[^>]*>([\s\S]*?)<\/option>/gi)) {
     const e = m[1].trim();
     const title = decodeHtmlEntities(m[2]).replace(/\s+/g, " ").trim();
-    if (title.includes("職能治療師")) {
+    if (title.includes("職能治療")) {
       exams.push({ e, y: yearFromExamCode(e), title });
     }
   }
@@ -231,8 +231,8 @@ function parseOpenDataCsv(csvText) {
     const e = String(r[iCode] || "").trim();
     const y = normalizeYear(r[iYear]) || yearFromExamCode(e);
     const title = String(r[iTitle] || "").trim();
-    // 108 年起考選部試題 PDF 採單欄 Unicode 格式，107 年以前多為雙欄或舊字型編碼
-    if (/^\d{5,6}$/.test(e) && y && Number(y) >= 2019 && !found.has(e)) {
+    // 同步 101 年（2012）起考選部 OpenData「職能治療師」考試；100 年可由 --year 100 同步
+    if (/^\d{5,6}$/.test(e) && y && Number(y) >= 2012 && !found.has(e)) {
       found.set(e, { y, e, title });
     }
   }
