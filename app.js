@@ -10,6 +10,7 @@ let isLoadingQuiz = false;
 let isGrading = false;
 let quizInstantExplain = false;
 let quizFinalized = false;
+let quizStreak = 0;
 let submitToken = 0;
 let lastNavIdx = -1;
 let activeQuestionIdx = 0;
@@ -91,8 +92,17 @@ function animateResultSummary(pct) {
   const ringEl = $("resultRingFill");
   const numEl = $("resultPctNum");
   const badgeEl = $("resultBadge");
-  if (resultEl) resultEl.classList.toggle("is-below-pass", pct < 60);
-  if (badgeEl) badgeEl.textContent = pct >= 60 ? "達到及格標準（≥ 60 分）" : "尚須加強複習";
+  if (resultEl) {
+    resultEl.classList.toggle("is-below-pass", pct < 60);
+    resultEl.classList.toggle("is-excellent", pct >= 80);
+  }
+  if (badgeEl) {
+    badgeEl.textContent = pct >= 80
+      ? "🏆 表現優異・穩健達標"
+      : pct >= 60
+        ? "✓ 達到及格標準（≥ 60 分）"
+        : "尚須加強複習";
+  }
   const targetOffset = String(Math.max(0, 100 - pct));
   if (typeof gsap === "undefined" || prefersReducedMotion) {
     if (ringEl) ringEl.style.strokeDashoffset = targetOffset;
@@ -801,6 +811,7 @@ async function loadBank() {
   updateRepeatInfo();
   maybePrefetchSelection();
   renderWrongBook();
+  updateHeroStats();
   refreshOfflineCacheStatus();
 }
 
@@ -1276,6 +1287,7 @@ async function startQuiz(mode = "normal") {
     activeQuestionIdx = 0;
     quizInstantExplain = Boolean($("instantExplain")?.checked);
     quizFinalized = false;
+    quizStreak = 0;
     quizReviewFilter = "all";
     setQuizViewMode(quizViewMode);
     $("quiz").classList?.remove("is-filtered-review");
@@ -1285,6 +1297,7 @@ async function startQuiz(mode = "normal") {
           <div class="quiz-progress-wrap">
             <span id="quizProgress" class="quiz-progress">作答進度：<strong>0 / ${picked.length}</strong>（剩 ${picked.length} 題）</span>
             <span class="quiz-mode-pill">${quizInstantExplain ? "每題立即對答案" : "交卷統一對答案"}</span>
+            <span id="quizStreakPill" class="quiz-streak-pill" hidden>🔥 連對 0 題</span>
             <span id="quizFlagCount" class="quiz-flag-pill" hidden>⚑ 待查 0</span>
           </div>
           <div class="quiz-nav-actions">
@@ -1323,11 +1336,13 @@ async function startQuiz(mode = "normal") {
       </aside>
       <div id="quizReviewEmpty" class="review-empty-msg" hidden></div>` +
       picked.map((q, i) => {
-        const metaText = [q.exam, q.subject].filter(Boolean).join("・");
+        const subCls = getSubjectColorClass(q.subject);
+        const subPill = q.subject ? `<span class="subject-pill ${subCls}">${esc(shortSubjectName(q.subject))}</span>` : "";
+        const examLabel = q.exam ? `<span>${esc(q.exam)}</span>` : "";
         return `
         <fieldset id="q${i}"${i === 0 ? ' class="is-active"' : ""}>
           <div class="q-card-meta">
-            <div class="q-meta-left"><span class="q-card-num">Q${String(i + 1).padStart(2, "0")} / ${String(picked.length).padStart(2, "0")}</span><span>${esc(metaText)}</span></div>
+            <div class="q-meta-left"><span class="q-card-num">Q${String(i + 1).padStart(2, "0")} / ${String(picked.length).padStart(2, "0")}</span>${subPill}${examLabel}</div>
             <button type="button" class="q-flag-btn" data-qidx="${i}" aria-pressed="false" title="標記為待查（快捷鍵 F）">⚑ 待查</button>
           </div>
           <div class="q-title">${i + 1}. ${fmt(q.q)}</div>
@@ -1335,7 +1350,8 @@ async function startQuiz(mode = "normal") {
             <label class="opt-item" data-qidx="${i}" data-oidx="${j}">
               <div class="opt-line">
                 <input type="radio" name="q${i}" value="${j}" />
-                <span class="opt-text">(${"ABCDEFGH"[j]}) ${fmt(opt)}</span>
+                <span class="opt-letter" aria-hidden="true">${"ABCDEFGH"[j]}</span>
+                <span class="opt-text">${fmt(opt)}</span>
                 <button type="button" class="opt-elim-btn" data-qidx="${i}" data-oidx="${j}" aria-pressed="false" title="畫線排除此選項（右鍵亦可切換）">排除</button>
               </div>
               <div class="opt-note" hidden></div>
@@ -1581,6 +1597,21 @@ function revealQuestionResult(q, i, chosen) {
     chip.classList.add(ok ? "right" : "wrong");
     chip.title = `第 ${i + 1} 題：${ok ? "答對" : (chosen === null ? "未作答" : "答錯")}`;
   }
+  if (quizInstantExplain) {
+    quizStreak = ok ? quizStreak + 1 : 0;
+    const streakEl = $("quizStreakPill");
+    if (streakEl) {
+      if (quizStreak >= 2) {
+        streakEl.textContent = `🔥 連對 ${quizStreak} 題`;
+        streakEl.hidden = false;
+        if (typeof gsap !== "undefined" && !prefersReducedMotion) {
+          gsap.fromTo(streakEl, { scale: 0.85 }, { scale: 1, duration: 0.25, ease: "back.out(2)", clearProps: "transform" });
+        }
+      } else {
+        streakEl.hidden = true;
+      }
+    }
+  }
   return ok;
 }
 
@@ -1818,18 +1849,21 @@ function renderWrongBook() {
     $("wrongList").hidden = true;
     $("wrongList").innerHTML = "";
     $("toggleWrongList").textContent = "檢視錯題清單";
+    updateHeroStats();
     return;
   }
   $("wrongList").innerHTML = shownList.map((q) => {
     const key = getQKey(q);
-    const source = [q.exam, q.subject, q.num ? `第 ${q.num} 題` : ""].filter(Boolean).join("・") || "自訂題庫";
+    const subCls = getSubjectColorClass(q.subject);
+    const subPill = q.subject ? `<span class="subject-pill ${subCls}">${esc(shortSubjectName(q.subject))}</span> ` : "";
+    const source = [q.exam, q.num ? `第 ${q.num} 題` : ""].filter(Boolean).join("・") || (q.subject ? "" : "自訂題庫");
     const ansIndices = q.answers || [q.answer];
     const ue = getUserExplain(q);
     const hasAnyUserNote = Boolean(ue && (ue.note || ue.options?.some(Boolean)));
     return `
       <div class="wrong-card" data-key="${esc(key)}">
         <div class="wrong-meta">
-          <span>${esc(source)}｜錯 ${q.wrongCount || 1} 次${q.lastTime ? `｜${esc(q.lastTime)}` : ""}${hasAnyUserNote ? '<span class="note-badge">已附詳解</span>' : ""}</span>
+          <span>${subPill}${esc(source)}${source ? "｜" : ""}錯 ${q.wrongCount || 1} 次${q.lastTime ? `｜${esc(q.lastTime)}` : ""}${hasAnyUserNote ? '<span class="note-badge">已附詳解</span>' : ""}</span>
           <div class="wrong-meta-actions">
             <button type="button" class="gemini-btn wrong-gemini" data-key="${esc(key)}" data-target="aiMode">問問 Gemini（網頁搜尋）</button>
             <button type="button" class="gemini-btn secondary wrong-gemini" data-key="${esc(key)}" data-target="geminiApp">複製題目到 Gemini App</button>
@@ -1852,11 +1886,41 @@ function renderWrongBook() {
         ${buildExplainEditorHtml(q, key, { showEditor: false })}
       </div>`;
   }).join("");
+  updateHeroStats();
 }
 
 // ---------- 成績紀錄與各科統計 ----------
 function shortSubjectName(name) {
   return String(name || "未分類").replace(/（[^）]*）$/, "");
+}
+
+function getSubjectColorClass(subject) {
+  const s = String(subject || "");
+  if (s.includes("解剖")) return "sub-0";
+  if (s.includes("概論")) return "sub-1";
+  if (s.includes("生理障礙") || s.includes("生理")) return "sub-2";
+  if (s.includes("心理")) return "sub-3";
+  if (s.includes("小兒")) return "sub-4";
+  if (s.includes("技術")) return "sub-5";
+  return "sub-2";
+}
+
+function updateHeroStats() {
+  const totalEl = $("heroTotalCount");
+  if (totalEl) {
+    const total = customBank ? customBank.length : (manifest?.total || 0);
+    totalEl.textContent = total ? `${total.toLocaleString()} 題` : "載入中…";
+  }
+  const doneEl = $("heroDoneCount");
+  if (doneEl) {
+    const stats = loadSubjectStats();
+    const sumDone = Object.values(stats).reduce((s, e) => s + (Number(e?.total) || 0), 0);
+    doneEl.textContent = `${sumDone.toLocaleString()} 題`;
+  }
+  const wrongEl = $("heroWrongCount");
+  if (wrongEl) {
+    wrongEl.textContent = `${loadWrongBook().length.toLocaleString()} 題`;
+  }
 }
 
 function loadSubjectStats() {
@@ -1985,7 +2049,7 @@ function renderHistory() {
       return `
         <div class="stat-row${tierCls}">
           <div class="stat-head">
-            <span class="stat-name" title="${esc(e.subject)}">${esc(shortSubjectName(e.subject))}${e.pct < 60 ? '<span class="weak-badge">弱科</span>' : ""}</span>
+            <span class="stat-name" title="${esc(e.subject)}"><span class="subject-pill ${getSubjectColorClass(e.subject)}">${esc(shortSubjectName(e.subject))}</span>${e.pct < 60 ? '<span class="weak-badge">弱科</span>' : ""}</span>
             <span class="stat-nums"><span class="stat-pct">${e.pct}%</span>（${e.correct} / ${e.total} 題）</span>
           </div>
           <div class="stat-bar-track" title="虛線標記為 60% 及格線">
@@ -2010,6 +2074,7 @@ function renderHistory() {
       $("toggleRecentHistory").textContent = "檢視最近紀錄";
     }
   }
+  updateHeroStats();
 }
 
 if ($("toggleRecentHistory")) {
@@ -2580,6 +2645,9 @@ if ($("workspaceNav")) {
     const btn = e.target.closest(".rail-item");
     if (btn && btn.dataset?.pane) switchWorkspace(btn.dataset.pane);
   };
+}
+if ($("heroWrongBtn")) {
+  $("heroWrongBtn").onclick = () => switchWorkspace("wrong");
 }
 if ($("quickScenarios")) {
   $("quickScenarios").onclick = (e) => {

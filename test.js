@@ -301,7 +301,7 @@ async function testServiceWorker() {
   let p;
   handlers.install({ waitUntil: (x) => { p = x; } });
   await p;
-  assert.strictEqual(swCaches.stores.get("ot-exam-app-v3").size, 9);
+  assert.strictEqual(swCaches.stores.get("ot-exam-app-v4").size, 9);
 
   handlers.activate({ waitUntil: (x) => { p = x; } });
   await p;
@@ -833,6 +833,29 @@ async function testWorkbenchAndExamTools() {
     },
   });
   assert.strictEqual(hNotes.getEl("userExplainCount").textContent, "個人詳解筆記：2 題");
+
+  // 7. Vibrant UI: Hero KPIs, #heroWrongBtn navigation, 6 subject badge colors, instant-mode streak pill
+  assert.strictEqual(hNotes.getEl("heroTotalCount").textContent, "12,480 題");
+  assert.strictEqual(hNotes.getEl("heroWrongCount").textContent, "1 題");
+  hNotes.getEl("heroWrongBtn").onclick();
+  assert.strictEqual(hNotes.getEl("paneWrong").hidden, false);
+  assert.strictEqual(hNotes.getEl("paneLauncher").hidden, true);
+  assert.strictEqual(hNotes.ctx.getSubjectColorClass("解剖學與生理學"), "sub-0");
+  assert.strictEqual(hNotes.ctx.getSubjectColorClass("小兒職能治療學"), "sub-4");
+  assert.strictEqual(hNotes.ctx.getSubjectColorClass("職能治療技術學"), "sub-5");
+
+  hNotes.getEl("count").value = "3";
+  hNotes.getEl("instantExplain").checked = true;
+  await hNotes.ctx.startQuiz("normal");
+  const streakPicked = vm.runInNewContext("picked", hNotes.ctx);
+  hNotes.ctx.revealQuestionResult(streakPicked[0], 0, streakPicked[0].answer);
+  assert.strictEqual(hNotes.getEl("quizStreakPill").hidden, true);
+  hNotes.ctx.revealQuestionResult(streakPicked[1], 1, streakPicked[1].answer);
+  assert.strictEqual(hNotes.getEl("quizStreakPill").hidden, false);
+  assert(hNotes.getEl("quizStreakPill").textContent.includes("連對 2 題"));
+  const wrongAns = (streakPicked[2].answer + 1) % streakPicked[2].options.length;
+  hNotes.ctx.revealQuestionResult(streakPicked[2], 2, wrongAns);
+  assert.strictEqual(hNotes.getEl("quizStreakPill").hidden, true);
 }
 
 (async () => {
